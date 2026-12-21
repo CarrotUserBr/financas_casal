@@ -640,6 +640,9 @@ function viewHome() {
       : `<div class="empty"><span class="ic">🌱</span>Nada lançado ainda. Manda um comprovante pro Muse que ele cadastra pra ti.</div>`}
   </section>
 
+  ${person === "viih" ? `<div class="love-note"><span class="heart">💗</span>
+    <div class="msg">“Não esquece que eu sempre vou te amar.”<span class="sign">Ass. Pablo</span></div></div>` : ""}
+
   <div class="manual-row">
     <button class="ghost small" id="manual-add">+ Registrar manualmente</button>
     <button class="ghost small" id="transfer">⇄ Transferir</button>
