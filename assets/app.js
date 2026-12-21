@@ -340,6 +340,7 @@ function render() {
     return;
   }
   if (!session || !person) return renderAuth(app);
+  document.body.dataset.person = person;
   const views = { inicio: viewHome, gastos: viewTx, metas: viewGoals, analises: viewAnalysis, ajustes: viewSettings };
   app.innerHTML = views[view]() + nav();
   bind();
@@ -371,6 +372,7 @@ async function fetchSetupStatus() {
   return setupStatus;
 }
 function renderAuth(app) {
+  document.body.dataset.person = authPerson;
   const pinSet = setupStatus ? !!setupStatus[authPerson] : null;
   app.innerHTML = `<div class="auth">
   <div class="logo">💜</div>
@@ -423,6 +425,7 @@ async function logout() {
     });
   } catch { /* sai local mesmo assim */ }
   clearSession();
+  document.body.dataset.person = authPerson;
   fatalError = ""; authError = ""; view = "inicio"; fetchSetupStatus().then(render);
   data = { accounts: [], tx: [], goals: [], contributions: [], budgets: {}, monthlyLimit: 0 };
   render();
@@ -477,6 +480,67 @@ function monthChart() {
     `<span class="${m === cursor ? "now" : ""}">${MONTHS_SHORT[Number(m.slice(5, 7)) - 1]}</span>`).join("");
   return `<div class="chart">${cols}</div><div class="chart-labels">${labels}</div>`;
 }
+/* Missões e pontos do mês — calculados dos dados, sem cadastro extra.
+   É o empurrãozinho visual dos prints; quem alimenta é o uso normal do app. */
+function monthMissions() {
+  const m = cursor;
+  const overdue = data.tx.filter((x) => x.type === "gasto" && x.status !== "pago" && isCountable(x) && x.date < today());
+  const savedThisMonth = r2(data.contributions.filter((c) => monthOf(c.date) === m)
+    .reduce((s, c) => s + c.amount, 0));
+  const t = monthTotals(data.tx, m);
+  const limit = data.monthlyLimit;
+  const launched = data.tx.filter((x) => monthOf(x.date) === m && !x.is_transfer).length;
+  const missions = [
+    { icon: "📅", name: "Contas em dia", pts: 30, done: overdue.length === 0,
+      meta: overdue.length === 0 ? "Nenhuma conta vencida" : overdue.length + " conta(s) vencida(s) pra baixar" },
+    { icon: "🎯", name: "Guardar nas metas", pts: 30, done: savedThisMonth > 0,
+      meta: savedThisMonth > 0 ? brl(savedThisMonth) + " guardado neste mês" : "Nada guardado neste mês ainda" },
+    { icon: "⚖️", name: limit ? "Respeitar o limite do mês" : "Fechar o mês no positivo", pts: 25,
+      done: limit ? t.spent <= limit : (t.income > 0 && t.leftover >= 0),
+      meta: limit ? brl(t.spent) + " de " + brl(limit)
+        : t.income > 0 ? "Sobrou " + brl(t.leftover) + " até agora" : "Esperando a primeira entrada do mês" },
+    { icon: "🧾", name: "Tudo registrado", pts: 15, done: launched >= 5,
+      meta: launched + " lançamento(s) neste mês" + (launched >= 5 ? "" : " · meta: 5") },
+  ];
+  const points = missions.filter((x) => x.done).reduce((s, x) => s + x.pts, 0);
+  const level = points >= 85 ? "Casal afiado 🏆" : points >= 55 ? "Organizados 💪" : points >= 30 ? "No caminho 🌱" : "Começando ✨";
+  return { missions, points, level };
+}
+function missionsCard() {
+  const { missions, points, level } = monthMissions();
+  return `<section class="card">
+    <div class="card-head"><h2>🏅 Missões do mês</h2><span class="chip violet">${level}</span></div>
+    <div class="row"><span class="points">${points}<span class="small muted"> / 100 pontos</span></span>
+      <span class="small muted">${missions.filter((x) => x.done).length} de ${missions.length} missões</span></div>
+    <div class="bar green"><i style="width:${points}%"></i></div>
+    ${missions.map((x) => `<div class="mission ${x.done ? "done" : ""}">
+      <div class="ic">${x.done ? "✅" : x.icon}</div>
+      <div class="mid"><div class="name">${esc(x.name)}</div><div class="meta">${esc(x.meta)}</div></div>
+      <span class="chip ${x.done ? "green" : "violet"}">+${x.pts} pts</span></div>`).join("")}
+  </section>`;
+}
+function invoiceCard(invoice) {
+  const cards = activeAccounts().filter((a) => a.kind === "cartao");
+  if (!cards.length) return "";
+  const totalLimit = r2(cards.reduce((s, a) => s + num(a.credit_limit), 0));
+  const usedPct = totalLimit ? Math.min(100, Math.round((invoice.total / totalLimit) * 100)) : 0;
+  const personalPct = invoice.total > 0 ? Math.round((invoice.personal / invoice.total) * 100) : 0;
+  const dueDays = [...new Set(cards.map((a) => a.due_day).filter(Boolean))];
+  return `<section class="card">
+    <div class="card-head"><h2>💳 Fatura do cartão</h2>
+      ${dueDays.length ? `<span class="hint">vence dia ${dueDays.join(", ")}</span>` : ""}</div>
+    <div class="big" style="font-size:32px">${brl(invoice.total)}</div>
+    ${invoice.total > 0 ? `<div class="split">
+        <i class="pessoal" style="width:${personalPct}%"></i>
+        <i class="empresa" style="width:${100 - personalPct}%"></i></div>
+      <div class="legend">
+        <span><span class="dot" style="background:var(--accent)"></span>Pessoal/casa <b>${brl(invoice.personal)}</b></span>
+        <span><span class="dot" style="background:var(--amber)"></span>Empresa CTS <b>${brl(invoice.company)}</b></span>
+      </div>` : `<p class="small muted" style="margin:6px 0 0">Fatura zerada. 🎉</p>`}
+    ${totalLimit ? `<div class="bar ${usedPct >= 85 ? "red" : usedPct >= 60 ? "amber" : ""}" style="margin-top:14px"><i style="width:${usedPct}%"></i></div>
+    <div class="small muted">${usedPct}% do limite total de ${brl(totalLimit)}</div>` : ""}
+  </section>`;
+}
 function viewHome() {
   const t = monthTotals(data.tx, cursor);
   const byKind = balancesByKind(data.accounts, data.tx);
@@ -501,7 +565,7 @@ function viewHome() {
   const greeting = hour < 6 ? "Boa madrugada" : hour < 12 ? "Bom dia" : hour < 18 ? "Boa tarde" : "Boa noite";
   return `
   <div class="topbar">
-    <div><div class="hello">${greeting},</div><h1>${esc(personName(person))} 💜</h1></div>
+    <div><div class="hello">${greeting},</div><h1>${esc(personName(person))} ${person === "viih" ? "💗" : "🥕"}</h1></div>
     <div class="row">
       <button class="ghost icon-btn" id="refresh-data" title="Atualizar" aria-label="Atualizar">↻</button>
       <div class="avatar">${esc(personName(person)[0] || "?")}</div>
@@ -524,8 +588,9 @@ function viewHome() {
   </section>
 
   <div class="row" style="margin-top:6px"><h2 style="text-transform:capitalize">${monthName(cursor)}</h2>${monthPicker()}</div>
-  <div class="stats">
+  <div class="stats four">
     <div class="stat in"><div class="ic">⬇️</div><div class="k">Entrou</div><div class="v pos">${brl(t.income)}</div></div>
+    <div class="stat left"><div class="ic">💜</div><div class="k">Sobrou</div><div class="v ${t.leftover >= 0 ? "pos" : "neg"}">${brl(t.leftover)}</div></div>
     <div class="stat paid"><div class="ic">✅</div><div class="k">Já pago</div><div class="v">${brl(t.paid)}</div></div>
     <div class="stat due"><div class="ic">⏳</div><div class="k">A pagar</div><div class="v warn">${brl(t.pending)}</div></div>
   </div>
@@ -536,6 +601,10 @@ function viewHome() {
     ${upcoming.length ? upcoming.map(dueRow).join("")
       : `<div class="empty"><span class="ic">🎉</span>Nada a pagar. Tudo em dia!</div>`}
   </section>
+
+  ${missionsCard()}
+
+  ${invoiceCard(invoice)}
 
   <section class="card">
     <div class="card-head"><h2>📍 Onde está o dinheiro</h2><span class="hint">pessoal do outro é privado</span></div>
@@ -621,7 +690,15 @@ function viewTx() {
     </div>
     ${receivable.count ? `<p class="sub" style="margin:12px 0 0">🧾 Empresa (CTS) a receber neste mês: <strong>${brl(receivable.total)}</strong> — fora dos totais acima.</p>` : ""}
   </section>
-  <input id="q" type="search" placeholder="Buscar lançamento…" value="${esc(filter.q)}">
+  <input id="q" type="search" placeholder="🔎 Buscar lançamento…" value="${esc(filter.q)}">
+  <div class="pills">
+    <button class="pill" data-shortcut="apagar">⏳ A pagar</button>
+    <button class="pill" data-shortcut="cartao">💳 Cartão</button>
+    <button class="pill" data-shortcut="empresa">🧾 Empresa CTS</button>
+    <button class="pill" data-shortcut="casa">🏠 Casa</button>
+    <button class="pill" data-shortcut="pessoal">👤 Pessoal</button>
+    <button class="pill" data-shortcut="limpar">✕ Limpar</button>
+  </div>
   <div class="pills">
     ${pill("faccount", "todas", "Todos os locais", filter.account)}
     ${activeAccounts().map((a) => pill("faccount", a.id, a.name, filter.account)).join("")}
@@ -994,6 +1071,14 @@ function bind() {
   };
   document.querySelectorAll("[data-faccount]").forEach((b) => b.onclick = () => { filter.account = b.dataset.faccount; render(); });
   document.querySelectorAll("[data-fstatus]").forEach((b) => b.onclick = () => { filter.status = b.dataset.fstatus; render(); });
+  document.querySelectorAll("[data-shortcut]").forEach((b) => b.onclick = () => {
+    const k = b.dataset.shortcut;
+    if (k === "apagar") filter.status = "pendente";
+    else if (k === "cartao") { const c = activeAccounts().find((a) => a.kind === "cartao"); if (c) filter.account = c.id; }
+    else if (k === "limpar") filter = { account: "todas", status: "todas", scope: "todas", q: "" };
+    else filter.scope = k;
+    render();
+  });
   document.querySelectorAll("[data-fscope]").forEach((b) => b.onclick = () => { filter.scope = b.dataset.fscope; render(); });
   const q = document.getElementById("q");
   if (q) q.oninput = () => { filter.q = q.value; const pos = q.selectionStart; render();
