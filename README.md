@@ -34,3 +34,12 @@ HTML/CSS/JS puro, sem build. GitHub Pages a partir da branch `main`, raiz.
 node --check assets/app.js
 node tests/logic.test.js
 ```
+
+## Muse da Viih lançando como ela
+
+A Viih pode dar ao Muse dela a mesma facilidade: ele autentica como ela
+(só o PIN dela + chave pública do app, RLS valendo) e lança na conjunta ou
+na pessoal dela — nunca na pessoal do Pablo. Instruções prontas para ela
+colar no Muse dela em [`ACESSO-MUSE-VIIH.md`](ACESSO-MUSE-VIIH.md), com o
+script [`muse-viih.py`](muse-viih.py) (contas/listar/lancar, com trava de
+duplicidade e escopo empresa bloqueado).
