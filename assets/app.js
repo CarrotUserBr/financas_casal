@@ -96,6 +96,25 @@ const brl = (v) => num(v).toLocaleString("pt-BR", { style: "currency", currency:
 const today = () => { const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); };
 const monthName = (m) => new Date(m + "-15T12:00:00").toLocaleDateString("pt-BR", { month: "long", year: "numeric" });
 const fmtDate = (d) => d ? String(d).slice(0, 10).split("-").reverse().join("/") : "";
+const CAT_ICON = { "Moradia": "🏠", "Alimentação": "🛒", "Transporte": "🚗", "Saúde": "💊",
+  "Lazer": "🎉", "Assinaturas": "🔁", "Compras": "🛍️", "Trabalho": "💼", "Outros": "✨" };
+const KIND_ICON = { maos: "💵", banco: "🏦", cartao: "💳" };
+const MONTHS_SHORT = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+const brlShort = (v) => Math.abs(num(v)) >= 1000
+  ? (num(v) / 1000).toLocaleString("pt-BR", { maximumFractionDigits: 1 }) + "k"
+  : String(Math.round(num(v)));
+function daysUntil(dateStr) {
+  const a = new Date(today() + "T12:00:00"), b = new Date(String(dateStr).slice(0, 10) + "T12:00:00");
+  return Math.round((b - a) / 86400000);
+}
+function urgencyChip(dateStr) {
+  const d = daysUntil(dateStr);
+  if (d < 0) return `<span class="chip red">vencido há ${-d} dia${d === -1 ? "" : "s"}</span>`;
+  if (d === 0) return `<span class="chip red">vence hoje</span>`;
+  if (d === 1) return `<span class="chip amber">amanhã</span>`;
+  if (d <= 7) return `<span class="chip amber">em ${d} dias</span>`;
+  return `<span class="chip green">em ${d} dias</span>`;
+}
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const personName = (id) => (PEOPLE.find((p) => p.id === id) || {}).name || id || "";
 const moneyInput = (v) => v === "" || v == null ? "" : String(v).replace(".", ",");
@@ -310,7 +329,7 @@ function alerts() {
 /* ---------- telas ---------- */
 function render() {
   const app = document.getElementById("app");
-  if (booting) { app.innerHTML = `<div class="auth"><h1>Finanças do Casal</h1><p class="muted">Carregando…</p></div>`; return; }
+  if (booting) { app.innerHTML = `<div class="auth"><div class="logo">💜</div><h1>Finanças do Casal</h1><p class="muted tagline">Carregando…</p></div>`; return; }
   if (fatalError) {
     app.innerHTML = `<div class="auth"><h1>Finanças do Casal</h1>
       <section class="card"><p>${esc(fatalError)}</p>
@@ -326,13 +345,19 @@ function render() {
   bind();
 }
 function nav() {
-  const item = (id, label) => `<button data-view="${id}" class="${view === id ? "on" : ""}">${label}</button>`;
-  return `<button class="fab" id="fab" aria-label="Registrar">+</button>
-  <nav>${item("inicio", "Início")}${item("gastos", "Gastos")}${item("metas", "Metas")}${item("analises", "Análises")}${item("ajustes", "Ajustes")}</nav>`;
+  const icons = {
+    inicio: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>',
+    gastos: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
+    metas: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/></svg>',
+    analises: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 20V10M12 20V4M19 20v-7"/></svg>',
+    ajustes: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg>',
+  };
+  const item = (id, label) => `<button data-view="${id}" class="${view === id ? "on" : ""}">${icons[id]}${label}</button>`;
+  return `<nav>${item("inicio", "Início")}${item("gastos", "Gastos")}${item("metas", "Metas")}${item("analises", "Análises")}${item("ajustes", "Ajustes")}</nav>`;
 }
 function monthPicker() {
-  return `<div class="row"><button class="ghost" data-month="-1" aria-label="Mês anterior">‹</button>
-  <strong style="text-transform:capitalize">${monthName(cursor)}</strong>
+  return `<div class="month-nav"><button class="ghost" data-month="-1" aria-label="Mês anterior">‹</button>
+  <span class="mname">${monthName(cursor)}</span>
   <button class="ghost" data-month="1" aria-label="Próximo mês">›</button></div>`;
 }
 async function derivePassword(personId, pin) {
@@ -348,15 +373,16 @@ async function fetchSetupStatus() {
 function renderAuth(app) {
   const pinSet = setupStatus ? !!setupStatus[authPerson] : null;
   app.innerHTML = `<div class="auth">
+  <div class="logo">💜</div>
   <h1>Finanças do Casal</h1>
-  <p class="muted">Escolhe quem és tu e digita teu PIN.
+  <p class="muted tagline">Escolhe quem és tu e digita teu PIN.
   ${pinSet === false ? "Primeira vez neste perfil: o PIN que digitares fica sendo o teu." : ""}</p>
   <div class="grid">
     ${PEOPLE.map((p) => `<button class="choice ${authPerson === p.id ? "on" : ""}" data-person="${p.id}">
       <span class="avatar">${p.name[0]}</span><strong>${p.name}</strong></button>`).join("")}
   </div>
   <section class="card">
-    <label>Teu PIN (4 a 6 números)<input id="auth-pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="••••"></label>
+    <label>Teu PIN (4 a 6 números)<input id="auth-pin" class="pin-input" type="password" inputmode="numeric" autocomplete="current-password" placeholder="••••" maxlength="6"></label>
     ${authError ? `<p class="small neg">${esc(authError)}</p>` : ""}
     <button id="auth-ok" style="width:100%">${pinSet === false ? "Criar PIN e entrar" : "Entrar"} como ${esc(personName(authPerson))}</button>
     <p class="small muted" style="text-align:center;margin:14px 0 0">Sem e-mail, sem confirmação. A conta pessoal do outro continua privada.</p>
@@ -402,20 +428,54 @@ async function logout() {
   render();
 }
 
-function accountRow(a) {
+function placeRow(a, maxPositive) {
   const isCard = a.kind === "cartao";
   const invoice = isCard ? cardInvoice([a], data.tx) : null;
   const value = isCard ? invoice.total : accountBalance(a, data.tx);
-  const pct = isCard && a.credit_limit ? Math.min(100, Math.round((value / a.credit_limit) * 100)) : 0;
-  return `<div class="tx"><div><strong>${esc(a.name)}</strong><br>
-    <span class="tag">${esc(KIND_LABEL[a.kind] || a.kind)}</span><span class="tag">${esc(ownerLabel(a))}</span>
-    ${a.bank ? `<span class="tag">${esc(a.bank)}</span>` : ""}
-    ${isCard && a.due_day ? `<span class="small muted">vence dia ${a.due_day}</span>` : ""}
-    ${isCard && a.credit_limit ? `<div class="bar"><i style="width:${pct}%"></i></div>
-      <span class="small muted">${pct}% do limite de ${brl(a.credit_limit)}</span>` : ""}
+  const limitPct = isCard && a.credit_limit ? Math.min(100, Math.round((value / a.credit_limit) * 100)) : null;
+  const sharePct = !isCard && maxPositive > 0 ? Math.max(0, Math.min(100, Math.round((value / maxPositive) * 100))) : 0;
+  const barClass = isCard ? (limitPct >= 85 ? "red" : limitPct >= 60 ? "amber" : "") : "teal";
+  const meta = [KIND_LABEL[a.kind] || a.kind, ownerLabel(a), a.bank || "",
+    isCard && a.due_day ? "vence dia " + a.due_day : "",
+    isCard && a.credit_limit ? limitPct + "% do limite de " + brl(a.credit_limit) : ""]
+    .filter(Boolean).join(" · ");
+  return `<div class="place">
+    <div class="ic">${KIND_ICON[a.kind] || "💰"}</div>
+    <div class="mid"><div class="name">${esc(a.name)}</div>
+      <div class="meta">${esc(meta)}</div>
+      ${isCard
+        ? (a.credit_limit ? `<div class="bar ${barClass}"><i style="width:${limitPct}%"></i></div>` : "")
+        : `<div class="bar ${barClass}"><i style="width:${sharePct}%"></i></div>`}
     </div>
-    <div style="text-align:right"><span class="small muted">${isCard ? "Fatura em aberto" : "Saldo"}</span><br>
-    <strong class="${value < 0 ? "neg" : ""}">${brl(value)}</strong></div></div>`;
+    <div class="val"><span class="k">${isCard ? "Fatura" : "Saldo"}</span>
+      <span class="${value < 0 ? "neg" : ""}">${brl(value)}</span></div>
+  </div>`;
+}
+function dueRow(t) {
+  const d = daysUntil(t.date);
+  const badgeClass = d <= 0 ? "hot" : d <= 7 ? "soon" : "";
+  const [, m, day] = String(t.date).slice(0, 10).split("-");
+  return `<div class="due-row">
+    <div class="date-badge ${badgeClass}"><span class="d">${Number(day)}</span><span class="m">${MONTHS_SHORT[Number(m) - 1] || ""}</span></div>
+    <div class="mid"><div class="name">${CAT_ICON[t.category] || "✨"} ${esc(t.description)}</div>
+      <div class="meta">${urgencyChip(t.date)} <span>${esc(accountName(t.account_id))} · ${esc(SCOPE_LABEL[t.scope] || t.scope)}</span></div></div>
+    <div><div class="val">${brl(t.amount)}</div>
+      <div class="actions" style="margin-top:5px;text-align:right"><button class="ghost small" data-pay="${esc(t.id)}">Baixar</button></div></div>
+  </div>`;
+}
+function monthChart() {
+  const months = [5, 4, 3, 2, 1, 0].map((n) => shiftMonth(cursor, -n));
+  const totals = months.map((m) => monthTotals(data.tx, m));
+  const max = Math.max(1, ...totals.map((t) => Math.max(t.spent, t.income)));
+  const cols = months.map((m, i) => {
+    const h = Math.max(3, Math.round((totals[i].spent / max) * 100));
+    return `<div class="col ${m === cursor ? "now" : ""}">
+      <span class="amt">${totals[i].spent ? brlShort(totals[i].spent) : ""}</span>
+      <div class="colbar" style="height:${h}%"></div></div>`;
+  }).join("");
+  const labels = months.map((m) =>
+    `<span class="${m === cursor ? "now" : ""}">${MONTHS_SHORT[Number(m.slice(5, 7)) - 1]}</span>`).join("");
+  return `<div class="chart">${cols}</div><div class="chart-labels">${labels}</div>`;
 }
 function viewHome() {
   const t = monthTotals(data.tx, cursor);
@@ -424,74 +484,118 @@ function viewHome() {
   const receivable = companyReceivable(data.tx);
   const hasCard = activeAccounts().some((a) => a.kind === "cartao");
   const limit = data.monthlyLimit;
-  const pct = limit ? Math.min(100, Math.round((t.spent / limit) * 100)) : 0;
+  const limitPct = limit ? Math.min(100, Math.round((t.spent / limit) * 100)) : 0;
   const upcoming = data.tx.filter((x) => x.type === "gasto" && x.status !== "pago" && isCountable(x))
     .sort((a, b) => a.date.localeCompare(b.date)).slice(0, 6);
-  const kindSection = (kind, title) => {
-    const list = activeAccounts().filter((a) => a.kind === kind);
-    if (!list.length) return "";
-    return `<h3 class="section-head">${title}</h3>${list.map(accountRow).join("")}`;
-  };
+  const upcomingTotal = r2(data.tx.filter((x) => x.type === "gasto" && x.status !== "pago" && isCountable(x))
+    .reduce((s, x) => s + x.amount, 0));
+  const places = activeAccounts();
+  const maxPositive = Math.max(0, ...places.filter((a) => a.kind !== "cartao")
+    .map((a) => accountBalance(a, data.tx)));
+  const recent = [...data.tx].sort((a, b) =>
+    String(b.created_at || b.date).localeCompare(String(a.created_at || a.date))).slice(0, 5);
+  const goalsSaved = r2(data.goals.reduce((s, g) => s + goalSaved(data.contributions, g.id), 0));
+  const goalsTarget = r2(data.goals.reduce((s, g) => s + g.target, 0));
+  const goalsPct = goalsTarget ? Math.min(100, Math.round((goalsSaved / goalsTarget) * 100)) : 0;
+  const hour = new Date().getHours();
+  const greeting = hour < 6 ? "Boa madrugada" : hour < 12 ? "Bom dia" : hour < 18 ? "Boa tarde" : "Boa noite";
   return `
-  <div class="row"><div><div class="muted small">Olá,</div><h1>${esc(personName(person))}</h1></div>
-  <div class="row"><button class="ghost small" id="refresh-data" title="Recarregar do servidor">↻ Atualizar</button>
-  <div class="avatar">${esc(personName(person)[0] || "?")}</div></div></div>
-  ${alerts().map((a) => `<div class="card alert">${esc(a)}</div>`).join("")}
+  <div class="topbar">
+    <div><div class="hello">${greeting},</div><h1>${esc(personName(person))} 💜</h1></div>
+    <div class="row">
+      <button class="ghost icon-btn" id="refresh-data" title="Atualizar" aria-label="Atualizar">↻</button>
+      <div class="avatar">${esc(personName(person)[0] || "?")}</div>
+    </div>
+  </div>
+  ${alerts().map((a) => `<div class="card alert">⚠️ ${esc(a)}</div>`).join("")}
+
   <section class="card hero">
-    <div class="muted small">Disponível (em mãos + bancos)</div>
+    <div class="label">Disponível agora · em mãos + bancos</div>
     <div class="big">${brl(byKind.disponivel)}</div>
-    <div class="grid3" style="margin-top:12px">
-      <div><div class="small muted">Em mãos</div><strong>${brl(byKind.maos)}</strong></div>
-      <div><div class="small muted">Nos bancos</div><strong>${brl(byKind.banco)}</strong></div>
-      <div><div class="small muted">Fatura do cartão</div><strong>${brl(byKind.cartao)}</strong></div>
+    <div class="sub">💵 ${brl(byKind.maos)} em mãos &nbsp;·&nbsp; 🏦 ${brl(byKind.banco)} nos bancos${hasCard ? ` &nbsp;·&nbsp; 💳 fatura ${brl(byKind.cartao)}` : ""}</div>
+    <div class="hero-stats">
+      <div class="hero-stat"><div class="k">Sobrou no mês</div>
+        <div class="v">${brl(t.leftover)}</div></div>
+      <div class="hero-stat"><div class="k">Ainda a pagar</div>
+        <div class="v">${brl(upcomingTotal)}</div></div>
     </div>
-    <p class="small muted" style="margin:12px 0 0">A conta pessoal do outro é privada e não aparece aqui.</p>
+    ${limit ? `<div class="bar" style="margin-top:16px"><i style="width:${limitPct}%"></i></div>
+    <div class="sub" style="margin-top:0">${limitPct}% do limite do mês (${brl(limit)}) · ainda pode gastar ${brl(Math.max(0, limit - t.spent))}</div>` : ""}
   </section>
-  <section class="card"><h2>Saldo por local</h2>
-    ${activeAccounts().length
-      ? kindSection("maos", "Em mãos") + kindSection("banco", "Bancos") + kindSection("cartao", "Cartões")
-      : `<p class="muted">Nenhum local ativo. Cria em Ajustes.</p>`}
+
+  <div class="row" style="margin-top:6px"><h2 style="text-transform:capitalize">${monthName(cursor)}</h2>${monthPicker()}</div>
+  <div class="stats">
+    <div class="stat in"><div class="ic">⬇️</div><div class="k">Entrou</div><div class="v pos">${brl(t.income)}</div></div>
+    <div class="stat paid"><div class="ic">✅</div><div class="k">Já pago</div><div class="v">${brl(t.paid)}</div></div>
+    <div class="stat due"><div class="ic">⏳</div><div class="k">A pagar</div><div class="v warn">${brl(t.pending)}</div></div>
+  </div>
+
+  <section class="card">
+    <div class="card-head"><h2>📅 Próximos vencimentos</h2>
+      ${upcoming.length ? `<span class="hint">${brl(upcomingTotal)} no total</span>` : ""}</div>
+    ${upcoming.length ? upcoming.map(dueRow).join("")
+      : `<div class="empty"><span class="ic">🎉</span>Nada a pagar. Tudo em dia!</div>`}
   </section>
-  <section class="card">${monthPicker()}
-    <h2 style="margin-top:14px">Resumo do mês</h2>
-    <div class="row"><span>Gastos do mês</span><strong>${brl(t.spent)}</strong></div>
-    ${limit ? `<div class="bar"><i style="width:${pct}%"></i></div>
-    <div class="small muted">${pct}% do limite de ${brl(limit)} · ainda pode gastar ${brl(Math.max(0, limit - t.spent))}</div>` : ""}
-    <div class="grid" style="margin-top:14px">
-      <div>↓ Entrou<br><strong>${brl(t.income)}</strong></div>
-      <div>✓ Já pago<br><strong>${brl(t.paid)}</strong></div>
-      <div>◷ A pagar<br><strong>${brl(t.pending)}</strong></div>
-      <div>♡ Sobrou<br><strong class="${t.leftover >= 0 ? "pos" : "neg"}">${brl(t.leftover)}</strong></div>
-    </div>
-    <p class="small muted">Sem contar gastos da empresa (CTS) nem transferências entre locais.</p>
+
+  <section class="card">
+    <div class="card-head"><h2>📍 Onde está o dinheiro</h2><span class="hint">pessoal do outro é privado</span></div>
+    ${places.length ? places.map((a) => placeRow(a, maxPositive)).join("")
+      : `<div class="empty"><span class="ic">👛</span>Nenhum local ativo. Cria em Ajustes.</div>`}
   </section>
-  ${hasCard || receivable.count ? `<section class="card"><h2>Cartão e empresa</h2>
-    ${hasCard ? `<div class="row"><span>Fatura pessoal/casa</span><strong>${brl(invoice.personal)}</strong></div>
-    <div class="row"><span>Fatura da empresa (CTS)</span><strong>${brl(invoice.company)}</strong></div>` : ""}
-    <div class="tx"><div><strong>A receber da CTS</strong><br>
-      <span class="small muted">${receivable.count} lançamento(s) da empresa ainda não reembolsado(s)</span></div>
-      <strong class="${receivable.total > 0 ? "warn" : ""}">${brl(receivable.total)}</strong></div>
-    ${receivable.count ? `<button id="company-paid" style="width:100%">Empresa pagou</button>
-    <p class="small muted">Marca esses lançamentos como reembolsados. A fatura do cartão continua pra pagar no banco normalmente.</p>` : ""}
+
+  ${receivable.count ? `<section class="card cts">
+    <div class="card-head"><h2>🧾 A receber da CTS</h2><span class="chip amber">${receivable.count} lançamento${receivable.count > 1 ? "s" : ""}</span></div>
+    <div class="big">${brl(receivable.total)}</div>
+    <p class="small muted" style="margin:6px 0 14px">Gasto da empresa pago por ti — fora das tuas contas pessoais${hasCard ? `. Na fatura do cartão: ${brl(invoice.company)} da empresa e ${brl(invoice.personal)} pessoal/casa` : ""}.</p>
+    <button id="company-paid" style="width:100%">Empresa pagou</button>
   </section>` : ""}
-  <section class="card"><h2>Contas a pagar</h2>
-    ${upcoming.length ? upcoming.map(txRow).join("") : `<p class="muted">Nada pendente. 🎉</p>`}
-  </section>`;
+
+  <section class="card">
+    <div class="card-head"><h2>📊 Gastos dos últimos meses</h2>
+      <button class="link small" data-view="analises">ver análises</button></div>
+    ${monthChart()}
+    <p class="small muted" style="margin:10px 0 0">Sem contar empresa (CTS) nem transferências.</p>
+  </section>
+
+  ${data.goals.length ? `<section class="card">
+    <div class="card-head"><h2>🎯 Metas</h2><button class="link small" data-view="metas">ver metas</button></div>
+    <div class="row"><span class="muted small">Guardado até agora</span><strong>${brl(goalsSaved)} de ${brl(goalsTarget)}</strong></div>
+    <div class="bar green"><i style="width:${goalsPct}%"></i></div>
+    <div class="small muted">${goalsPct}% do caminho · ${data.goals.length} meta${data.goals.length > 1 ? "s" : ""}</div>
+  </section>` : ""}
+
+  <section class="card">
+    <div class="card-head"><h2>🕘 Últimos lançamentos</h2>
+      <button class="link small" data-view="gastos">ver todos</button></div>
+    ${recent.length ? recent.map(txRow).join("")
+      : `<div class="empty"><span class="ic">🌱</span>Nada lançado ainda. Manda um comprovante pro Muse que ele cadastra pra ti.</div>`}
+  </section>
+
+  <div class="manual-row">
+    <button class="ghost small" id="manual-add">+ Registrar manualmente</button>
+    <button class="ghost small" id="transfer">⇄ Transferir</button>
+  </div>`;
 }
 function txRow(t) {
   const sign = t.type === "receita" ? "+" : "−";
   const overdue = t.status !== "pago" && t.date < today() && isCountable(t);
-  return `<div class="tx"><div><strong>${esc(t.description)}</strong><br>
-    <span class="tag">${esc(t.category)}</span><span class="tag">${esc(accountName(t.account_id))}</span>
-    <span class="tag ${t.scope === "empresa" ? "empresa" : ""}">${esc(SCOPE_LABEL[t.scope] || t.scope)}</span>
-    ${t.is_transfer ? `<span class="tag">Transferência</span>` : ""}
-    ${t.scope === "empresa" ? `<span class="tag ${t.reimbursed ? "ok" : "empresa"}">${t.reimbursed ? "Reembolsado" : "A receber da CTS"}</span>` : ""}
-    <span class="small muted">${fmtDate(t.date)}${t.created_by ? " · por " + esc(personName(t.created_by)) : ""}</span>
-    <span class="tag">${t.status === "pago" ? "Pago" : "A pagar"}</span>
-    ${overdue ? `<span class="tag empresa">Vencido</span>` : ""}</div>
-    <div style="text-align:right"><strong class="${t.type === "receita" ? "pos" : ""}">${sign} ${brl(t.amount)}</strong><br>
-    ${t.status !== "pago" && !t.is_transfer ? `<button class="ghost small" data-pay="${esc(t.id)}">Baixar</button>` : ""}
-    <button class="ghost small" data-edit="${esc(t.id)}">Editar</button></div></div>`;
+  const meta = [fmtDate(t.date), accountName(t.account_id), SCOPE_LABEL[t.scope] || t.scope,
+    t.created_by ? "por " + personName(t.created_by) : ""].filter(Boolean).join(" · ");
+  return `<div class="tx">
+    <div class="ic">${t.is_transfer ? "⇄" : (CAT_ICON[t.category] || "✨")}</div>
+    <div class="mid"><div class="name">${esc(t.description)}</div>
+      <div class="meta">${esc(meta)}</div>
+      <div class="meta">
+        ${t.is_transfer ? `<span class="tag">Transferência</span>` : ""}
+        ${t.scope === "empresa" ? `<span class="tag ${t.reimbursed ? "ok" : "empresa"}">${t.reimbursed ? "CTS reembolsou" : "A receber da CTS"}</span>` : ""}
+        ${overdue ? `<span class="chip red">vencido</span>` : t.status !== "pago" && !t.is_transfer ? `<span class="chip amber">a pagar</span>` : ""}
+      </div></div>
+    <div><div class="val ${t.type === "receita" ? "pos" : ""}">${sign} ${brl(t.amount)}</div>
+      <div class="actions">
+        ${t.status !== "pago" && !t.is_transfer ? `<button class="ghost small" data-pay="${esc(t.id)}">Baixar</button>` : ""}
+        <button class="ghost small" data-edit="${esc(t.id)}">Editar</button>
+      </div></div>
+  </div>`;
 }
 function viewTx() {
   let list = data.tx.filter((t) => monthOf(t.date) === cursor)
@@ -505,15 +609,17 @@ function viewTx() {
   const receivable = companyReceivable(data.tx.filter((x) => monthOf(x.date) === cursor));
   const pill = (attr, id, label, current) =>
     `<button class="pill ${current === id ? "on" : ""}" data-${attr}="${esc(id)}">${esc(label)}</button>`;
-  return `<h1>Gastos</h1><p class="muted">Entradas e saídas do mês, incluindo empresa e transferências (marcadas).</p>
-  <section class="card hero">${monthPicker()}
-    <div class="row" style="margin-top:12px"><span>Total que saiu (casa + pessoal)</span><strong class="big" style="font-size:26px">${brl(t.spent)}</strong></div>
-    <div class="grid3" style="margin-top:10px">
-      <div class="small">Já pago<br><strong>${brl(t.paid)}</strong></div>
-      <div class="small">A pagar<br><strong>${brl(t.pending)}</strong></div>
-      <div class="small">Entrou<br><strong>${brl(t.income)}</strong></div>
+  return `<div class="topbar"><div><h1>Gastos</h1><div class="hello">Entradas e saídas do mês</div></div>
+    <button class="ghost small" id="manual-add">+ Registrar</button></div>
+  <section class="card hero">
+    <div class="row"><span class="label">Total que saiu · casa + pessoal</span>${monthPicker()}</div>
+    <div class="big" style="font-size:34px;margin-top:6px">${brl(t.spent)}</div>
+    <div class="hero-stats" style="grid-template-columns:repeat(3,1fr)">
+      <div class="hero-stat"><div class="k">Entrou</div><div class="v">${brl(t.income)}</div></div>
+      <div class="hero-stat"><div class="k">Já pago</div><div class="v">${brl(t.paid)}</div></div>
+      <div class="hero-stat"><div class="k">A pagar</div><div class="v">${brl(t.pending)}</div></div>
     </div>
-    ${receivable.count ? `<p class="small" style="margin:10px 0 0">Empresa (CTS) neste mês a receber: <strong>${brl(receivable.total)}</strong> — fora dos totais acima.</p>` : ""}
+    ${receivable.count ? `<p class="sub" style="margin:12px 0 0">🧾 Empresa (CTS) a receber neste mês: <strong>${brl(receivable.total)}</strong> — fora dos totais acima.</p>` : ""}
   </section>
   <input id="q" type="search" placeholder="Buscar lançamento…" value="${esc(filter.q)}">
   <div class="pills">
@@ -524,15 +630,14 @@ function viewTx() {
     ${pill("fstatus", "todas", "Todas", filter.status)}${pill("fstatus", "pendente", "A pagar", filter.status)}${pill("fstatus", "pago", "Pagas", filter.status)}
     ${pill("fscope", "todas", "Todos os escopos", filter.scope)}${pill("fscope", "casa", "Casa", filter.scope)}${pill("fscope", "pessoal", "Pessoal", filter.scope)}${pill("fscope", "empresa", "Empresa CTS", filter.scope)}
   </div>
-  <section class="card">${list.length ? list.map(txRow).join("") : `<p class="muted">Nenhum lançamento com esses filtros neste mês.</p>`}</section>
-  <button class="ghost" id="transfer">Transferir entre locais</button>`;
+  <section class="card">${list.length ? list.map(txRow).join("") : `<div class="empty"><span class="ic">🔍</span>Nenhum lançamento com esses filtros neste mês.</div>`}</section>
+  <div class="manual-row"><button class="ghost small" id="transfer">⇄ Transferir entre locais</button></div>`;
 }
 function viewGoals() {
   const savedOf = (g) => goalSaved(data.contributions, g.id);
   const saved = r2(data.goals.reduce((s, g) => s + savedOf(g), 0));
   const target = r2(data.goals.reduce((s, g) => s + g.target, 0));
-  return `<div class="row"><h1>Metas e desejos</h1><button id="new-goal">+ Nova meta</button></div>
-  <p class="muted">Um pouco todo mês, até chegar lá.</p>
+  return `<div class="topbar"><div><h1>Metas 🎯</h1><div class="hello">Um pouco todo mês, até chegar lá</div></div><button class="ghost small" id="new-goal">+ Nova meta</button></div>
   <section class="card"><div class="grid3">
     <div class="small muted">JÁ GUARDADO<br><strong style="color:var(--text)">${brl(saved)}</strong></div>
     <div class="small muted">FALTA JUNTAR<br><strong style="color:var(--text)">${brl(Math.max(0, target - saved))}</strong></div>
@@ -565,7 +670,7 @@ function viewAnalysis() {
   const maxMonth = Math.max(1, ...months.map((m) => monthTotals(data.tx, m).spent));
   const delta = (a, b) => b ? `${a >= b ? "▲" : "▼"} ${brl(Math.abs(a - b))} (${Math.round(Math.abs(a - b) / b * 100)}%) vs. mês anterior` : "sem mês anterior pra comparar";
   const receivable = companyReceivable(data.tx.filter((t) => monthOf(t.date) === cursor));
-  return `<h1>Análises</h1><p class="muted">Para onde foi o dinheiro. Empresa (CTS) e transferências ficam fora.</p>
+  return `<div class="topbar"><div><h1>Análises 📊</h1><div class="hello">Para onde foi o dinheiro</div></div></div>
   <section class="card">${monthPicker()}
     <div class="tx"><span>Entrou</span><strong>${brl(cur.income)}</strong></div>
     <div class="small muted">${delta(cur.income, prev.income)}</div>
@@ -578,21 +683,20 @@ function viewAnalysis() {
     </div>
     ${receivable.count ? `<p class="small muted">A receber da CTS neste mês: ${brl(receivable.total)} (não entra nas contas acima).</p>` : ""}
   </section>
-  <section class="card"><h2>Gastos por categoria</h2>
-    ${cats.length ? cats.map(([c, v]) => `<div class="row"><span>${esc(c)}${data.budgets[c] ? ` <span class="small muted">/ ${brl(data.budgets[c])}</span>` : ""}</span><strong>${brl(v)}</strong></div>
+  <section class="card"><div class="card-head"><h2>Gastos por categoria</h2></div>
+    ${cats.length ? cats.map(([c, v]) => `<div class="row"><span>${CAT_ICON[c] || "✨"} ${esc(c)}${data.budgets[c] ? ` <span class="small muted">/ ${brl(data.budgets[c])}</span>` : ""}</span><strong>${brl(v)}</strong></div>
       <div class="bar"><i style="width:${Math.round(v / max * 100)}%"></i></div>`).join("")
       : `<p class="muted">Sem gastos neste mês.</p>`}
   </section>
   ${accountRows.length ? `<section class="card"><h2>Gastos por local</h2>
     ${accountRows.map(([id, v]) => `<div class="row"><span>${esc(accountName(id))}</span><strong>${brl(v)}</strong></div>`).join("")}
   </section>` : ""}
-  <section class="card"><h2>Últimos 6 meses</h2>
-    ${months.map((m) => `<div class="row small"><span style="text-transform:capitalize">${monthName(m)}</span><span>${brl(monthTotals(data.tx, m).spent)}</span></div>
-      <div class="bar"><i style="width:${Math.round(monthTotals(data.tx, m).spent / maxMonth * 100)}%"></i></div>`).join("")}
+  <section class="card"><div class="card-head"><h2>Gastos dos últimos 6 meses</h2></div>
+${monthChart()}
   </section>`;
 }
 function viewSettings() {
-  return `<h1>Ajustes</h1>
+  return `<div class="topbar"><div><h1>Ajustes ⚙️</h1><div class="hello">Locais, limites e conta</div></div></div>
   <section class="card"><h2>Locais (contas)</h2>
     ${data.accounts.map((a) => `<div class="tx"><div><strong>${esc(a.name)}</strong><br>
       <span class="tag">${esc(KIND_LABEL[a.kind] || a.kind)}</span><span class="tag">${esc(ownerLabel(a))}</span>
@@ -873,7 +977,7 @@ async function saveBudgets(inputs) {
 function bind() {
   document.querySelectorAll("[data-view]").forEach((b) => b.onclick = () => { view = b.dataset.view; render(); });
   document.querySelectorAll("[data-month]").forEach((b) => b.onclick = () => { cursor = shiftMonth(cursor, Number(b.dataset.month)); render(); });
-  const fab = document.getElementById("fab"); if (fab) fab.onclick = () => txModal(null);
+  const manualAdd = document.getElementById("manual-add"); if (manualAdd) manualAdd.onclick = () => txModal(null);
   document.querySelectorAll("[data-pay]").forEach((b) => b.onclick = () =>
     mutate(() => api("/rest/v1/fc_transactions?id=eq." + encodeURIComponent(b.dataset.pay),
       { method: "PATCH", body: { status: "pago" } }), "Baixa feita.", { close: false }));
