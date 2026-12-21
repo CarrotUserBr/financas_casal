@@ -1,8 +1,7 @@
 -- Finanças do Casal — tabelas fc_* no projeto Supabase existente (Acegua-Security),
 -- isoladas das tabelas do sistema de gestão e protegidas por RLS.
--- Login: Supabase Auth (e-mail+senha). Cada usuário reivindica seu perfil
--- (pablo/viih) via fc_claim_profile com o código do casal: o primeiro a
--- entrar define o código, o outro precisa do mesmo código.
+-- Login estilo protótipo: escolher Pablo/Viih + PIN + código do casal, sem
+-- e-mail. Contas internas fixas no Auth; ver migration no fim deste arquivo.
 
 create extension if not exists pgcrypto;
 
@@ -178,3 +177,147 @@ create policy fc_budgets_all on public.fc_budgets
   for all using (public.fc_person() is not null) with check (public.fc_person() is not null);
 create policy fc_settings_all on public.fc_settings
   for all using (public.fc_person() is not null) with check (public.fc_person() is not null);
+
+
+-- ===== Migration financas_casal_pin_login (+ search_path/grants) =====
+-- Entrada estilo protótipo: escolher Pablo/Viih + PIN + código do casal,
+-- sem e-mail. Contas internas fixas no Auth (e-mail .invalid, já confirmado,
+-- senha aleatória até o PIN ser definido). A senha real da conta é derivada
+-- no aparelho de PIN+código (SHA-256) e gravada como bcrypt via RPC.
+create extension if not exists pgcrypto;
+
+alter table public.fc_profiles add column if not exists pin_hash text;
+
+-- Limpeza de teste do modelo antigo (só fc_*; nada do sistema de gestão).
+delete from public.fc_goal_contributions;
+delete from public.fc_goals;
+delete from public.fc_transactions;
+delete from public.fc_budgets;
+delete from public.fc_settings;
+delete from public.fc_household;
+delete from public.fc_profiles;
+
+do $$
+declare
+  v_person text;
+  v_email text;
+  v_id uuid;
+begin
+  foreach v_person in array array['pablo','viih'] loop
+    v_email := v_person || '@financas-casal.invalid';
+    select id into v_id from auth.users where email = v_email;
+    if v_id is null then
+      v_id := gen_random_uuid();
+      insert into auth.users (
+        instance_id, id, aud, role, email, encrypted_password,
+        email_confirmed_at, confirmation_token, recovery_token,
+        email_change_token_new, email_change, email_change_token_current,
+        reauthentication_token, raw_app_meta_data, raw_user_meta_data,
+        is_super_admin, is_sso_user, is_anonymous, created_at, updated_at)
+      values (
+        '00000000-0000-0000-0000-000000000000', v_id, 'authenticated',
+        'authenticated', v_email, crypt(gen_random_uuid()::text, gen_salt('bf')),
+        now(), '', '', '', '', '', '',
+        '{"provider":"email","providers":["email"]}'::jsonb, '{}'::jsonb,
+        false, false, false, now(), now());
+      insert into auth.identities (
+        provider_id, user_id, identity_data, provider,
+        last_sign_in_at, created_at, updated_at)
+      values (
+        v_id::text, v_id,
+        jsonb_build_object('sub', v_id::text, 'email', v_email,
+          'email_verified', true, 'phone_verified', false),
+        'email', now(), now(), now());
+    end if;
+    insert into public.fc_profiles (user_id, person, display_name)
+    values (v_id, v_person, case v_person when 'pablo' then 'Pablo' else 'Viih' end)
+    on conflict (person) do update set user_id = excluded.user_id;
+  end loop;
+end $$;
+
+create or replace function public.fc_setup_status()
+returns jsonb language sql stable security definer set search_path = public as $$
+  select jsonb_build_object(
+    'household', exists (select 1 from public.fc_household where id = 1),
+    'pablo', exists (select 1 from public.fc_profiles where person = 'pablo' and pin_hash is not null),
+    'viih', exists (select 1 from public.fc_profiles where person = 'viih' and pin_hash is not null))
+$$;
+
+create or replace function public.fc_setup_pin(p_person text, p_pin text, p_code text, p_derived text)
+returns text language plpgsql security definer set search_path = public, auth as $$
+declare
+  v_hash text;
+  v_uid uuid;
+  v_pin_hash text;
+begin
+  if p_person not in ('pablo','viih') then raise exception 'perfil inválido'; end if;
+  if p_pin !~ '^[0-9]{4,6}$' then raise exception 'PIN inválido'; end if;
+  if length(coalesce(p_code,'')) < 6 then raise exception 'código do casal precisa de pelo menos 6 caracteres'; end if;
+  if length(coalesce(p_derived,'')) < 32 then raise exception 'dados inválidos'; end if;
+
+  select user_id, pin_hash into v_uid, v_pin_hash
+    from public.fc_profiles where person = p_person;
+  if v_uid is null then raise exception 'perfil não encontrado'; end if;
+  if v_pin_hash is not null then raise exception 'PIN já definido'; end if;
+
+  select code_hash into v_hash from public.fc_household where id = 1;
+  if v_hash is null then
+    insert into public.fc_household (id, code_hash)
+    values (1, crypt(p_code, gen_salt('bf')));
+  elsif crypt(p_code, v_hash) <> v_hash then
+    raise exception 'código do casal incorreto';
+  end if;
+
+  update public.fc_profiles set pin_hash = crypt(p_pin, gen_salt('bf'))
+    where person = p_person;
+  update auth.users
+    set encrypted_password = crypt(p_derived, gen_salt('bf')), updated_at = now()
+    where id = v_uid;
+  return p_person;
+end;
+$$;
+
+create or replace function public.fc_change_pin(p_current_pin text, p_new_pin text, p_code text, p_derived text)
+returns text language plpgsql security definer set search_path = public, auth as $$
+declare
+  v_person text := public.fc_person();
+  v_hash text;
+  v_pin_hash text;
+begin
+  if v_person is null then raise exception 'não autenticado'; end if;
+  if p_new_pin !~ '^[0-9]{4,6}$' then raise exception 'PIN inválido'; end if;
+  if length(coalesce(p_derived,'')) < 32 then raise exception 'dados inválidos'; end if;
+  select code_hash into v_hash from public.fc_household where id = 1;
+  if v_hash is null or crypt(coalesce(p_code,''), v_hash) <> v_hash then
+    raise exception 'código do casal incorreto';
+  end if;
+  select pin_hash into v_pin_hash from public.fc_profiles where person = v_person;
+  if v_pin_hash is null or crypt(coalesce(p_current_pin,''), v_pin_hash) <> v_pin_hash then
+    raise exception 'PIN atual incorreto';
+  end if;
+  update public.fc_profiles set pin_hash = crypt(p_new_pin, gen_salt('bf'))
+    where person = v_person;
+  update auth.users
+    set encrypted_password = crypt(p_derived, gen_salt('bf')), updated_at = now()
+    where id = auth.uid();
+  return v_person;
+end;
+$$;
+
+drop function if exists public.fc_claim_profile(text, text);
+
+revoke all on function public.fc_setup_status() from public;
+grant execute on function public.fc_setup_status() to anon, authenticated;
+revoke all on function public.fc_setup_pin(text, text, text, text) from public;
+grant execute on function public.fc_setup_pin(text, text, text, text) to anon, authenticated;
+revoke all on function public.fc_change_pin(text, text, text, text) from public, anon;
+grant execute on function public.fc_change_pin(text, text, text, text) to authenticated;
+
+alter function public.fc_setup_pin(text,text,text,text) set search_path = public, auth, extensions;
+alter function public.fc_change_pin(text,text,text,text) set search_path = public, auth, extensions;
+grant select on public.fc_profiles to authenticated;
+grant select, insert, update, delete on
+  public.fc_accounts, public.fc_transactions, public.fc_goals,
+  public.fc_goal_contributions, public.fc_budgets, public.fc_settings
+  to authenticated;
+revoke all on public.fc_household from anon, authenticated;

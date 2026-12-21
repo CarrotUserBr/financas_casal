@@ -7,7 +7,7 @@
 
 const SUPABASE_URL = "https://vsynebbxtonblnqcuhwh.supabase.co";
 const SUPABASE_KEY = "sb_publishable_wUMFRYom0pc-LvZQkGL5lw_ELnpKcO5"; // publishable: pública por design
-const SESSION_KEY = "financas-casal-session-v2";
+const SESSION_KEY = "financas-casal-session-v3";
 const PEOPLE = [{ id: "pablo", name: "Pablo" }, { id: "viih", name: "Viih" }];
 const CATEGORIES = ["Moradia", "Alimentação", "Transporte", "Saúde", "Lazer", "Assinaturas", "Compras", "Trabalho", "Outros"];
 const KIND_LABEL = { maos: "Em mãos", banco: "Banco", cartao: "Cartão" };
@@ -113,8 +113,7 @@ let view = "inicio";
 let cursor = monthOf(today());
 let filter = { account: "todas", status: "todas", scope: "todas", q: "" };
 let booting = true, fatalError = "", busy = false, lastLoad = 0;
-let authMode = "login", authError = "", authNotice = "", authEmail = "";
-let claimPerson = "pablo", claimError = "";
+let authError = "", authPerson = "pablo", setupStatus = null;
 
 const activeAccounts = () => data.accounts.filter((a) => a.active !== false);
 const accountById = (id) => data.accounts.find((a) => a.id === id);
@@ -127,7 +126,10 @@ const allCategories = () => [...new Set([...CATEGORIES, ...Object.keys(data.budg
 function friendlyError(payload, status) {
   const raw = (payload && (payload.message || payload.msg || payload.error_description || payload.error)) || "";
   const m = String(raw).toLowerCase();
-  if (m.includes("invalid login credentials")) return "E-mail ou senha incorretos.";
+  if (m.includes("invalid login credentials")) return "PIN ou código do casal incorretos.";
+  if (m.includes("pin já definido") || m.includes("pin ja definido")) return "Esse perfil já tem PIN. Entra com o PIN e o código do casal.";
+  if (m.includes("código do casal incorreto") || m.includes("codigo do casal incorreto")) return "Código do casal incorreto.";
+  if (m.includes("pin inválido") || m.includes("pin invalido")) return "PIN precisa ter de 4 a 6 números.";
   if (m.includes("already registered") || m.includes("already exists") && m.includes("user"))
     return "Esse e-mail já tem conta. Tenta entrar em vez de criar.";
   if (m.includes("email not confirmed")) return "E-mail ainda não confirmado. Abre o link que chegou no teu e-mail e depois entra.";
@@ -321,8 +323,7 @@ function render() {
     document.getElementById("fatal-logout").onclick = logout;
     return;
   }
-  if (!session) return renderAuth(app);
-  if (!person) return renderClaim(app);
+  if (!session || !person) return renderAuth(app);
   const views = { inicio: viewHome, gastos: viewTx, metas: viewGoals, analises: viewAnalysis, ajustes: viewSettings };
   app.innerHTML = views[view]() + nav();
   bind();
@@ -337,91 +338,64 @@ function monthPicker() {
   <strong style="text-transform:capitalize">${monthName(cursor)}</strong>
   <button class="ghost" data-month="1" aria-label="Próximo mês">›</button></div>`;
 }
+async function derivePassword(personId, pin, code) {
+  const raw = new TextEncoder().encode(`financas-casal:v1:${personId}:${pin}:${code}`);
+  const digest = await crypto.subtle.digest("SHA-256", raw);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function fetchSetupStatus() {
+  try { setupStatus = await authPost("/rest/v1/rpc/fc_setup_status", {}); }
+  catch { setupStatus = null; }
+  return setupStatus;
+}
 function renderAuth(app) {
-  const creating = authMode === "signup";
+  const pinSet = setupStatus ? !!setupStatus[authPerson] : null;
+  const householdSet = setupStatus ? !!setupStatus.household : null;
   app.innerHTML = `<div class="auth">
   <h1>Finanças do Casal</h1>
-  <p class="muted">Conta conjunta + pessoal de cada um, sincronizado entre os dois celulares. A pessoal do outro continua privada.</p>
-  <section class="card">
-    <h2>${creating ? "Criar conta" : "Entrar"}</h2>
-    <label>E-mail<input id="auth-email" type="email" autocomplete="email" value="${esc(authEmail)}" placeholder="teu@email.com"></label>
-    <label>Senha<input id="auth-pass" type="password" autocomplete="${creating ? "new-password" : "current-password"}" placeholder="••••••••"></label>
-    ${authError ? `<p class="small neg">${esc(authError)}</p>` : ""}
-    ${authNotice ? `<p class="small pos">${esc(authNotice)}</p>` : ""}
-    <button id="auth-ok" style="width:100%">${creating ? "Criar conta" : "Entrar"}</button>
-    <p class="small muted" style="text-align:center;margin:14px 0 0">
-      ${creating ? "Já tens conta?" : "Ainda não tens conta?"}
-      <button class="link" id="auth-toggle">${creating ? "Entrar" : "Criar conta"}</button></p>
-  </section></div>`;
-  document.getElementById("auth-toggle").onclick = () => {
-    authMode = creating ? "login" : "signup"; authError = ""; authNotice = ""; render();
-  };
-  const submit = async () => {
-    const email = document.getElementById("auth-email").value.trim();
-    const password = document.getElementById("auth-pass").value;
-    authEmail = email; authError = ""; authNotice = "";
-    if (!email || !password) { authError = "Preenche e-mail e senha."; return render(); }
-    if (creating && password.length < 6) { authError = "Senha precisa ter pelo menos 6 caracteres."; return render(); }
-    const btn = document.getElementById("auth-ok"); btn.disabled = true; btn.textContent = "Um momento…";
-    try {
-      if (creating) {
-        const res = await authPost("/auth/v1/signup", { email, password });
-        if (res && res.user && Array.isArray(res.user.identities) && res.user.identities.length === 0) {
-          authMode = "login"; authError = "Esse e-mail já tem conta. Tenta entrar."; return render();
-        }
-        if (!saveSession(res)) {
-          authMode = "login";
-          authNotice = "Conta criada! Confirma o e-mail pelo link que chegou na tua caixa de entrada e depois entra aqui.";
-          return render();
-        }
-      } else {
-        const res = await authPost("/auth/v1/token?grant_type=password", { email, password });
-        if (!saveSession(res)) throw new Error("Não deu pra entrar. Tenta de novo.");
-      }
-      booting = true; render();
-      await loadProfileAndData();
-      booting = false; view = "inicio"; render();
-    } catch (e) {
-      booting = false;
-      if (session && !person && e.status !== 401) { fatalError = e.message; }
-      else { clearSession(); authError = e.message; }
-      render();
-    }
-  };
-  document.getElementById("auth-ok").onclick = submit;
-  document.getElementById("auth-pass").onkeydown = (e) => { if (e.key === "Enter") submit(); };
-}
-function renderClaim(app) {
-  app.innerHTML = `<div class="auth">
-  <h1>Quem és tu?</h1>
-  <p class="muted">Escolhe teu perfil e digita o <strong>código do casal</strong>.
-  O primeiro a entrar define o código (mínimo 6 caracteres); o outro usa o mesmo código pra entrar no mesmo casal.</p>
+  <p class="muted">Escolhe quem és tu, digita teu PIN e o código do casal.
+  ${householdSet === false ? "O primeiro a entrar define o código do casal; o outro usa o mesmo." :
+    pinSet === false ? "Primeira vez neste perfil: o PIN que digitares fica sendo o teu." : ""}</p>
   <div class="grid">
-    ${PEOPLE.map((p) => `<button class="choice ${claimPerson === p.id ? "on" : ""}" data-claim="${p.id}">
+    ${PEOPLE.map((p) => `<button class="choice ${authPerson === p.id ? "on" : ""}" data-person="${p.id}">
       <span class="avatar">${p.name[0]}</span><strong>${p.name}</strong></button>`).join("")}
   </div>
   <section class="card">
-    <label>Código do casal<input id="claim-code" type="text" autocomplete="off" placeholder="Ex.: nosso-codigo-secreto"></label>
-    ${claimError ? `<p class="small neg">${esc(claimError)}</p>` : ""}
-    <button id="claim-ok" style="width:100%">Entrar como ${esc(personName(claimPerson))}</button>
-  </section>
-  <button class="ghost" id="claim-logout">Sair desta conta</button></div>`;
-  app.querySelectorAll("[data-claim]").forEach((b) => b.onclick = () => { claimPerson = b.dataset.claim; claimError = ""; render(); });
-  document.getElementById("claim-logout").onclick = logout;
-  document.getElementById("claim-ok").onclick = async () => {
-    const code = document.getElementById("claim-code").value.trim();
-    if (code.length < 6) { claimError = "O código do casal precisa ter pelo menos 6 caracteres."; return render(); }
-    const btn = document.getElementById("claim-ok"); btn.disabled = true; btn.textContent = "Um momento…";
+    <label>Teu PIN (4 a 6 números)<input id="auth-pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="••••"></label>
+    <label>Código do casal<input id="auth-code" type="password" autocomplete="off" placeholder="código combinado entre vocês"></label>
+    ${authError ? `<p class="small neg">${esc(authError)}</p>` : ""}
+    <button id="auth-ok" style="width:100%">${pinSet === false ? "Criar PIN e entrar" : "Entrar"} como ${esc(personName(authPerson))}</button>
+    <p class="small muted" style="text-align:center;margin:14px 0 0">Sem e-mail, sem confirmação. A conta pessoal do outro continua privada.</p>
+  </section></div>`;
+  app.querySelectorAll("[data-person]").forEach((b) => b.onclick = () => { authPerson = b.dataset.person; authError = ""; render(); });
+  const submit = async () => {
+    const pin = document.getElementById("auth-pin").value.trim();
+    const code = document.getElementById("auth-code").value.trim();
+    authError = "";
+    if (!/^\d{4,6}$/.test(pin)) { authError = "PIN precisa ter de 4 a 6 números."; return render(); }
+    if (code.length < 6) { authError = "O código do casal precisa ter pelo menos 6 caracteres."; return render(); }
+    const btn = document.getElementById("auth-ok"); btn.disabled = true; btn.textContent = "Um momento…";
     try {
-      await api("/rest/v1/rpc/fc_claim_profile", { method: "POST", body: { p_person: claimPerson, p_code: code } });
+      const derived = await derivePassword(authPerson, pin, code);
+      const status = await fetchSetupStatus();
+      if (status && !status[authPerson]) {
+        await authPost("/rest/v1/rpc/fc_setup_pin",
+          { p_person: authPerson, p_pin: pin, p_code: code, p_derived: derived });
+      }
+      const res = await authPost("/auth/v1/token?grant_type=password",
+        { email: authPerson + "@financas-casal.invalid", password: derived });
+      if (!saveSession(res)) throw new Error("Não deu pra entrar. Tenta de novo.");
       booting = true; render();
       await loadProfileAndData();
+      if (!person) throw new Error("Perfil não encontrado. Tenta de novo.");
       booting = false; view = "inicio"; render();
       toast("Pronto, " + personName(person) + "! Dados sincronizados.");
     } catch (e) {
-      booting = false; claimError = e.message; render();
+      booting = false; clearSession(); authError = e.message; render();
     }
   };
+  document.getElementById("auth-ok").onclick = submit;
+  document.getElementById("auth-code").onkeydown = (e) => { if (e.key === "Enter") submit(); };
 }
 async function logout() {
   try {
@@ -431,7 +405,7 @@ async function logout() {
     });
   } catch { /* sai local mesmo assim */ }
   clearSession();
-  fatalError = ""; authError = ""; authNotice = ""; view = "inicio";
+  fatalError = ""; authError = ""; view = "inicio"; fetchSetupStatus().then(render);
   data = { accounts: [], tx: [], goals: [], contributions: [], budgets: {}, monthlyLimit: 0 };
   render();
 }
@@ -626,7 +600,6 @@ function viewAnalysis() {
   </section>`;
 }
 function viewSettings() {
-  const email = session && session.user ? session.user.email : "";
   return `<h1>Ajustes</h1>
   <section class="card"><h2>Locais (contas)</h2>
     ${data.accounts.map((a) => `<div class="tx"><div><strong>${esc(a.name)}</strong><br>
@@ -659,8 +632,9 @@ function viewSettings() {
     <button class="ghost" id="export">Exportar backup (JSON)</button></div>
   </section>
   <section class="card"><h2>Conta</h2>
-    <p class="small muted">Entrando como <strong style="color:var(--text)">${esc(personName(person))}</strong>${email ? " · " + esc(email) : ""}</p>
-    <button class="danger" id="logout">Sair</button>
+    <p class="small muted">Entrando como <strong style="color:var(--text)">${esc(personName(person))}</strong> (PIN + código do casal)</p>
+    <div class="row wrap"><button class="ghost" id="change-pin">Trocar meu PIN</button>
+    <button class="danger" id="logout">Sair</button></div>
   </section>`;
 }
 
@@ -986,16 +960,40 @@ function bind() {
     mutate(async () => {}, "Dados atualizados.", { close: false }));
   const out = document.getElementById("logout");
   if (out) out.onclick = logout;
+  const cp = document.getElementById("change-pin");
+  if (cp) cp.onclick = () => {
+    const root = modal(`<h2>Trocar meu PIN</h2>
+      <label>PIN atual<input id="cp-current" type="password" inputmode="numeric"></label>
+      <label>Novo PIN (4 a 6 números)<input id="cp-new" type="password" inputmode="numeric"></label>
+      <label>Código do casal<input id="cp-code" type="password"></label>
+      <div class="row wrap"><button id="cp-ok">Trocar PIN</button>
+      <button class="ghost" id="cp-cancel">Cancelar</button></div>`);
+    root.querySelector("#cp-cancel").onclick = closeModal;
+    root.querySelector("#cp-ok").onclick = async () => {
+      const current = root.querySelector("#cp-current").value.trim();
+      const next = root.querySelector("#cp-new").value.trim();
+      const code = root.querySelector("#cp-code").value.trim();
+      if (!/^\d{4,6}$/.test(next)) return toast("Novo PIN precisa ter de 4 a 6 números.", true);
+      if (code.length < 6) return toast("Código do casal incorreto.", true);
+      try {
+        const derived = await derivePassword(person, next, code);
+        await api("/rest/v1/rpc/fc_change_pin", { method: "POST",
+          body: { p_current_pin: current, p_new_pin: next, p_code: code, p_derived: derived } });
+        closeModal(); toast("PIN trocado. Usa o novo na próxima entrada.");
+      } catch (e) { toast(e.message, true); }
+    };
+  };
 }
 
 /* ---------- boot ---------- */
 async function boot() {
   booting = true; fatalError = ""; render();
   restoreSession();
-  if (!session) { booting = false; render(); return; }
+  if (!session) { await fetchSetupStatus(); booting = false; render(); return; }
   try {
     await ensureFresh();
     await loadProfileAndData();
+    if (!person) { clearSession(); await fetchSetupStatus(); }
     booting = false; render();
   } catch (e) {
     booting = false;
