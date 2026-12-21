@@ -1,83 +1,328 @@
 "use strict";
-/* Finanças do Casal — 2 usuários (Pablo e Viih), 3 contas.
-   Persistência local (localStorage). Caminho Supabase: ver README + supabase/schema.sql */
-const KEY = "financas-casal-v1";
+/* Finanças do Casal — Pablo + Viih, sincronizado via Supabase REST (fetch puro).
+   Privacidade (conta pessoal do outro invisível) é garantida pelo RLS no banco;
+   aqui só exibimos o que a API devolve. Escopo "empresa" (gasto da CTS) não
+   entra nos totais/limites pessoais e fica como "a receber da empresa" até
+   ser reembolsado. */
+
+const SUPABASE_URL = "https://vsynebbxtonblnqcuhwh.supabase.co";
+const SUPABASE_KEY = "sb_publishable_wUMFRYom0pc-LvZQkGL5lw_ELnpKcO5"; // publishable: pública por design
+const SESSION_KEY = "financas-casal-session-v2";
 const PEOPLE = [{ id: "pablo", name: "Pablo" }, { id: "viih", name: "Viih" }];
-const ACCOUNTS = [
-  { id: "conjunta", name: "Conta conjunta", owner: null },
-  { id: "pablo", name: "Pessoal do Pablo", owner: "pablo" },
-  { id: "viih", name: "Pessoal da Viih", owner: "viih" },
-];
 const CATEGORIES = ["Moradia", "Alimentação", "Transporte", "Saúde", "Lazer", "Assinaturas", "Compras", "Trabalho", "Outros"];
-const brl = (v) => (v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-const today = () => new Date().toISOString().slice(0, 10);
-const monthOf = (d) => (d || "").slice(0, 7);
-const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+const KIND_LABEL = { maos: "Em mãos", banco: "Banco", cartao: "Cartão" };
+const SCOPE_LABEL = { casa: "Casa", pessoal: "Pessoal", empresa: "Empresa CTS" };
 
-function emptyState() {
-  return { pins: {}, initial: { conjunta: 0, pablo: 0, viih: 0 }, tx: [], goals: [], budgets: {}, monthlyLimit: 0 };
+/* ---------- lógica pura (testável sem DOM/rede) ---------- */
+const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+const monthOf = (d) => String(d || "").slice(0, 7);
+function parseAmount(v) {
+  if (typeof v === "number") return v;
+  let s = String(v ?? "").trim().replace(/R\$\s?/g, "").replace(/\s/g, "");
+  if (!s) return NaN;
+  if (s.includes(",")) s = s.replace(/\./g, "").replace(",", ".");
+  return parseFloat(s);
 }
-let state = load();
-let session = null; // person id
-let view = "inicio";
-let cursor = monthOf(today());
-let filter = { account: "todas", status: "todas", q: "" };
-
-function load() {
-  try { return Object.assign(emptyState(), JSON.parse(localStorage.getItem(KEY)) || {}); }
-  catch { return emptyState(); }
-}
-function save() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch { /* sem storage */ } }
-async function hashPin(pin, person) {
-  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(person + ":" + pin));
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-const visibleAccounts = () => ACCOUNTS.filter((a) => !a.owner || a.owner === session);
-const canSee = (accountId) => visibleAccounts().some((a) => a.id === accountId);
-const myTx = () => state.tx.filter((t) => canSee(t.account));
-function balance(accountId) {
-  return (state.initial[accountId] || 0) + state.tx
-    .filter((t) => t.account === accountId && t.status === "pago")
-    .reduce((s, t) => s + (t.type === "receita" ? t.amount : -t.amount), 0);
-}
-function monthTx(m) { return myTx().filter((t) => monthOf(t.date) === m && t.type !== "transferencia"); }
-function totals(m) {
-  const list = monthTx(m);
-  const sum = (f) => list.filter(f).reduce((s, t) => s + t.amount, 0);
+/* Conta nos totais/limites pessoais? Empresa e transferência, não. */
+const isCountable = (t) => !t.is_transfer && t.scope !== "empresa";
+function monthTotals(tx, month) {
+  const list = (tx || []).filter((t) => monthOf(t.date) === month && isCountable(t));
+  const sum = (f) => r2(list.filter(f).reduce((s, t) => s + num(t.amount), 0));
   const income = sum((t) => t.type === "receita");
   const paid = sum((t) => t.type === "gasto" && t.status === "pago");
   const pending = sum((t) => t.type === "gasto" && t.status !== "pago");
-  return { income, paid, pending, spent: paid + pending, leftover: income - paid - pending };
+  const spent = r2(paid + pending);
+  return { income, paid, pending, spent, leftover: r2(income - spent) };
 }
+/* Saldo real do local: inicial + lançamentos pagos (inclui empresa/transferência,
+   porque o dinheiro se mexeu de verdade). */
+function accountBalance(account, tx) {
+  return r2(num(account.initial_balance) + (tx || [])
+    .filter((t) => t.account_id === account.id && t.status === "pago")
+    .reduce((s, t) => s + (t.type === "receita" ? num(t.amount) : -num(t.amount)), 0));
+}
+/* Fatura em aberto do(s) cartão(ões): lançamentos ainda "a pagar" no cartão,
+   separados em pessoal/casa x empresa. Transferência (pagamento da fatura) não entra. */
+function cardInvoice(accounts, tx) {
+  const cardIds = new Set((accounts || []).filter((a) => a.kind === "cartao").map((a) => a.id));
+  let personal = 0, company = 0;
+  for (const t of tx || []) {
+    if (!cardIds.has(t.account_id) || t.is_transfer || t.status === "pago") continue;
+    const signed = t.type === "receita" ? -num(t.amount) : num(t.amount);
+    if (t.scope === "empresa") company += signed; else personal += signed;
+  }
+  return { personal: r2(personal), company: r2(company), total: r2(personal + company) };
+}
+/* A receber da empresa: gastos escopo empresa ainda não reembolsados. */
+function companyReceivable(tx) {
+  const items = (tx || []).filter((t) => t.type === "gasto" && t.scope === "empresa" && !t.reimbursed && !t.is_transfer);
+  return { items, count: items.length, total: r2(items.reduce((s, t) => s + num(t.amount), 0)) };
+}
+function balancesByKind(accounts, tx) {
+  const active = (accounts || []).filter((a) => a.active !== false);
+  const sumKind = (kind) => r2(active.filter((a) => a.kind === kind)
+    .reduce((s, a) => s + accountBalance(a, tx), 0));
+  const maos = sumKind("maos"), banco = sumKind("banco");
+  return { maos, banco, disponivel: r2(maos + banco), cartao: cardInvoice(active, tx).total };
+}
+function categoryTotals(tx, month) {
+  const byCat = {};
+  for (const t of tx || []) {
+    if (monthOf(t.date) !== month || t.type !== "gasto" || !isCountable(t)) continue;
+    byCat[t.category || "Outros"] = r2((byCat[t.category || "Outros"] || 0) + num(t.amount));
+  }
+  return Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+}
+function scopeTotals(tx, month) {
+  const out = { casa: 0, pessoal: 0 };
+  for (const t of tx || []) {
+    if (monthOf(t.date) !== month || t.type !== "gasto" || !isCountable(t)) continue;
+    if (t.scope === "pessoal") out.pessoal = r2(out.pessoal + num(t.amount));
+    else out.casa = r2(out.casa + num(t.amount));
+  }
+  return out;
+}
+const goalSaved = (contributions, goalId) =>
+  r2((contributions || []).filter((c) => c.goal_id === goalId).reduce((s, c) => s + num(c.amount), 0));
 function shiftMonth(m, n) {
   const [y, mo] = m.split("-").map(Number);
   const d = new Date(y, mo - 1 + n, 1);
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
 }
-const monthName = (m) => new Date(m + "-15T12:00:00").toLocaleDateString("pt-BR", { month: "long", year: "numeric" });
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const personName = (id) => PEOPLE.find((p) => p.id === id).name;
-const accountName = (id) => ACCOUNTS.find((a) => a.id === id).name;
 
+/* ---------- estado da tela ---------- */
+const brl = (v) => num(v).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+const today = () => { const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); };
+const monthName = (m) => new Date(m + "-15T12:00:00").toLocaleDateString("pt-BR", { month: "long", year: "numeric" });
+const fmtDate = (d) => d ? String(d).slice(0, 10).split("-").reverse().join("/") : "";
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const personName = (id) => (PEOPLE.find((p) => p.id === id) || {}).name || id || "";
+const moneyInput = (v) => v === "" || v == null ? "" : String(v).replace(".", ",");
+function uuid() {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = Math.random() * 16 | 0; return (c === "x" ? r : (r & 0x3 | 0x8)).toString(16);
+  });
+}
+
+let session = null;        // {access_token, refresh_token, expires_at, user}
+let person = null;         // 'pablo' | 'viih'
+let data = { accounts: [], tx: [], goals: [], contributions: [], budgets: {}, monthlyLimit: 0 };
+let view = "inicio";
+let cursor = monthOf(today());
+let filter = { account: "todas", status: "todas", scope: "todas", q: "" };
+let booting = true, fatalError = "", busy = false, lastLoad = 0;
+let authMode = "login", authError = "", authNotice = "", authEmail = "";
+let claimPerson = "pablo", claimError = "";
+
+const activeAccounts = () => data.accounts.filter((a) => a.active !== false);
+const accountById = (id) => data.accounts.find((a) => a.id === id);
+const accountName = (id) => (accountById(id) || {}).name || "Local removido";
+const ownerLabel = (a) => a.owner_person ? personName(a.owner_person) : "Conjunta";
+const allCategories = () => [...new Set([...CATEGORIES, ...Object.keys(data.budgets),
+  ...data.tx.map((t) => t.category).filter(Boolean)])];
+
+/* ---------- Supabase REST ---------- */
+function friendlyError(payload, status) {
+  const raw = (payload && (payload.message || payload.msg || payload.error_description || payload.error)) || "";
+  const m = String(raw).toLowerCase();
+  if (m.includes("invalid login credentials")) return "E-mail ou senha incorretos.";
+  if (m.includes("already registered") || m.includes("already exists") && m.includes("user"))
+    return "Esse e-mail já tem conta. Tenta entrar em vez de criar.";
+  if (m.includes("email not confirmed")) return "E-mail ainda não confirmado. Abre o link que chegou no teu e-mail e depois entra.";
+  if (m.includes("password") && (m.includes("weak") || m.includes("short") || m.includes("least")))
+    return "Senha muito fraca/curta. Usa pelo menos 6 caracteres.";
+  if (m.includes("invalid email") || m.includes("unable to validate email")) return "E-mail inválido, confere aí.";
+  if (m.includes("rate limit") || status === 429) return "Muitas tentativas seguidas. Espera um pouquinho e tenta de novo.";
+  if (m.includes("already") && (m.includes("claim") || m.includes("profile") || m.includes("person") || m.includes("taken")))
+    return "Esse perfil já foi escolhido por outra conta. Se és tu, entra com o e-mail que usaste da primeira vez.";
+  if (m.includes("code") && (m.includes("invalid") || m.includes("wrong") || m.includes("incorrect") || m.includes("mismatch")))
+    return "Código do casal incorreto. É o mesmo código que o primeiro a entrar definiu.";
+  if (m.includes("foreign key"))
+    return "Não deu pra apagar: ainda há lançamentos ligados a isso. Desativa o local em vez de apagar.";
+  if (m.includes("check constraint") || m.includes("violates"))
+    return "Algum valor não foi aceito pelo servidor. Confere os campos e tenta de novo.";
+  if (m.includes("row-level security") || m.includes("permission denied") || status === 403)
+    return "Sem permissão pra isso (a conta pessoal do outro é privada).";
+  if (status === 401) return "Sessão expirada. Entra de novo, por favor.";
+  return raw ? "Não deu certo: " + raw : "Não deu certo (erro " + status + "). Tenta de novo.";
+}
+async function fetchJson(url, options) {
+  let res;
+  try { res = await fetch(url, options); }
+  catch { throw new Error("Sem conexão com o servidor. Confere a internet e tenta de novo."); }
+  const text = await res.text();
+  let payload = null;
+  if (text) { try { payload = JSON.parse(text); } catch { payload = { message: text }; } }
+  if (!res.ok) { const e = new Error(friendlyError(payload, res.status)); e.status = res.status; throw e; }
+  return payload;
+}
+function saveSession(payload) {
+  if (!payload || !payload.access_token) return false;
+  session = {
+    access_token: payload.access_token,
+    refresh_token: payload.refresh_token || (session && session.refresh_token) || "",
+    expires_at: payload.expires_at || Math.floor(Date.now() / 1000) + (payload.expires_in || 3600),
+    user: payload.user || (session && session.user) || null,
+  };
+  try { localStorage.setItem(SESSION_KEY, JSON.stringify(session)); } catch { /* sem storage */ }
+  return true;
+}
+function restoreSession() {
+  try { session = JSON.parse(localStorage.getItem(SESSION_KEY)) || null; } catch { session = null; }
+  if (session && !session.access_token) session = null;
+}
+function clearSession() {
+  session = null; person = null;
+  try { localStorage.removeItem(SESSION_KEY); } catch { /* sem storage */ }
+}
+let refreshing = null;
+function refreshSession() {
+  if (!session || !session.refresh_token) return Promise.reject(new Error("Sessão expirada. Entra de novo, por favor."));
+  if (!refreshing) {
+    refreshing = fetchJson(SUPABASE_URL + "/auth/v1/token?grant_type=refresh_token", {
+      method: "POST",
+      headers: { apikey: SUPABASE_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: session.refresh_token }),
+    }).then((p) => { if (!saveSession(p)) throw new Error("Sessão expirada. Entra de novo, por favor."); })
+      .catch((e) => { // refresh recusado pelo servidor = sessão morta; falha de rede, mantém
+        if (e.status === 400 || e.status === 401) {
+          clearSession(); const err = new Error("Sessão expirada. Entra de novo, por favor."); err.status = 401; throw err;
+        }
+        throw e;
+      })
+      .finally(() => { refreshing = null; });
+  }
+  return refreshing;
+}
+async function ensureFresh() {
+  if (session && session.expires_at && session.expires_at - Math.floor(Date.now() / 1000) < 60)
+    await refreshSession();
+}
+async function api(path, { method = "GET", body, retry = true } = {}) {
+  await ensureFresh();
+  const headers = { apikey: SUPABASE_KEY, Authorization: "Bearer " + (session ? session.access_token : SUPABASE_KEY) };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (method !== "GET") headers.Prefer = "return=representation";
+  try {
+    return await fetchJson(SUPABASE_URL + path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  } catch (e) {
+    if (e.status === 401 && retry && session && session.refresh_token) {
+      await refreshSession();
+      return api(path, { method, body, retry: false });
+    }
+    throw e;
+  }
+}
+async function authPost(path, body) {
+  return fetchJson(SUPABASE_URL + path, {
+    method: "POST",
+    headers: { apikey: SUPABASE_KEY, Authorization: "Bearer " + SUPABASE_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/* ---------- carregar dados ---------- */
+const normTx = (t) => ({ ...t, amount: num(t.amount), date: String(t.date || "").slice(0, 10),
+  category: t.category || "Outros", scope: t.scope || "casa", status: t.status || "pendente",
+  is_transfer: !!t.is_transfer, reimbursed: !!t.reimbursed });
+const normAccount = (a) => ({ ...a, initial_balance: num(a.initial_balance),
+  credit_limit: a.credit_limit == null ? null : num(a.credit_limit),
+  due_day: a.due_day == null ? null : Number(a.due_day), sort: num(a.sort), active: a.active !== false });
+async function loadData() {
+  const [accounts, tx, goals, contributions, budgets, settings] = await Promise.all([
+    api("/rest/v1/fc_accounts?select=*&order=sort.asc,created_at.asc&limit=10000"),
+    api("/rest/v1/fc_transactions?select=*&order=date.desc,created_at.desc&limit=10000"),
+    api("/rest/v1/fc_goals?select=*&order=created_at.asc&limit=10000"),
+    api("/rest/v1/fc_goal_contributions?select=*&order=date.desc,created_at.desc&limit=10000"),
+    api("/rest/v1/fc_budgets?select=*&limit=10000"),
+    api("/rest/v1/fc_settings?select=*&limit=10000"),
+  ]);
+  const monthly = (settings || []).find((s) => s.key === "monthly_limit");
+  let monthlyLimit = 0;
+  if (monthly) {
+    const v = monthly.value;
+    monthlyLimit = num(typeof v === "object" && v !== null ? (v.value ?? v.amount) : v);
+  }
+  data = {
+    accounts: (accounts || []).map(normAccount),
+    tx: (tx || []).map(normTx),
+    goals: (goals || []).map((g) => ({ ...g, target: num(g.target), deadline: g.deadline ? String(g.deadline).slice(0, 10) : "" })),
+    contributions: (contributions || []).map((c) => ({ ...c, amount: num(c.amount), date: String(c.date || "").slice(0, 10) })),
+    budgets: Object.fromEntries((budgets || []).map((b) => [b.category, num(b.monthly_limit)])),
+    monthlyLimit,
+  };
+  lastLoad = Date.now();
+}
+async function loadProfileAndData() {
+  const profiles = await api("/rest/v1/fc_profiles?select=*");
+  person = profiles && profiles.length ? profiles[0].person : null;
+  if (person) await loadData();
+}
+
+/* ---------- avisos / escrita ---------- */
+function toast(msg, isError) {
+  let el = document.getElementById("toast");
+  if (!el) { el = document.createElement("div"); el.id = "toast"; document.body.appendChild(el); }
+  el.textContent = msg;
+  el.className = "toast show" + (isError ? " err" : "");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.className = "toast"; }, isError ? 6000 : 3200);
+}
+/* Executa a escrita, recarrega tudo do servidor e redesenha. */
+async function mutate(fn, successMsg, { close = true } = {}) {
+  if (busy) return;
+  busy = true;
+  document.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+  try {
+    await fn();
+    await loadData();
+    if (close) closeModal();
+    render();
+    if (successMsg) toast(successMsg);
+  } catch (e) {
+    if (e.status === 401) { clearSession(); closeModal(); render(); }
+    toast(e.message || "Não deu certo. Tenta de novo.", true);
+  } finally {
+    busy = false;
+    document.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+  }
+}
+
+/* ---------- alertas ---------- */
 function alerts() {
   const out = [];
-  const t = totals(monthOf(today()));
-  for (const [cat, limit] of Object.entries(state.budgets)) {
+  const m = monthOf(today());
+  const t = monthTotals(data.tx, m);
+  for (const [cat, limit] of Object.entries(data.budgets)) {
     if (!limit) continue;
-    const spent = monthTx(monthOf(today())).filter((x) => x.type === "gasto" && x.category === cat)
+    const spent = data.tx.filter((x) => monthOf(x.date) === m && x.type === "gasto" && isCountable(x) && x.category === cat)
       .reduce((s, x) => s + x.amount, 0);
     if (spent >= limit * 0.8) out.push(`${cat} perto do limite: ${brl(spent)} de ${brl(limit)} neste mês.`);
   }
-  const due = myTx().filter((x) => x.type === "gasto" && x.status !== "pago" && x.date <= today());
+  const due = data.tx.filter((x) => x.type === "gasto" && x.status !== "pago" && isCountable(x) && x.date <= today());
   if (due.length) out.push(`${due.length} conta(s) vencida(s) ou vencendo hoje, somando ${brl(due.reduce((s, x) => s + x.amount, 0))}.`);
-  if (state.monthlyLimit && t.spent >= state.monthlyLimit * 0.85)
-    out.push(`Gastos do mês em ${Math.round((t.spent / state.monthlyLimit) * 100)}% do limite de ${brl(state.monthlyLimit)}.`);
+  if (data.monthlyLimit && t.spent >= data.monthlyLimit * 0.85)
+    out.push(`Gastos do mês em ${Math.round((t.spent / data.monthlyLimit) * 100)}% do limite de ${brl(data.monthlyLimit)}.`);
   return out;
 }
 
+/* ---------- telas ---------- */
 function render() {
   const app = document.getElementById("app");
-  if (!session) return renderLogin(app);
+  if (booting) { app.innerHTML = `<div class="auth"><h1>Finanças do Casal</h1><p class="muted">Carregando…</p></div>`; return; }
+  if (fatalError) {
+    app.innerHTML = `<div class="auth"><h1>Finanças do Casal</h1>
+      <section class="card"><p>${esc(fatalError)}</p>
+      <div class="row wrap"><button id="retry-boot">Tentar de novo</button>
+      <button class="ghost" id="fatal-logout">Sair</button></div></section></div>`;
+    document.getElementById("retry-boot").onclick = boot;
+    document.getElementById("fatal-logout").onclick = logout;
+    return;
+  }
+  if (!session) return renderAuth(app);
+  if (!person) return renderClaim(app);
   const views = { inicio: viewHome, gastos: viewTx, metas: viewGoals, analises: viewAnalysis, ajustes: viewSettings };
   app.innerHTML = views[view]() + nav();
   bind();
@@ -88,343 +333,686 @@ function nav() {
   <nav>${item("inicio", "Início")}${item("gastos", "Gastos")}${item("metas", "Metas")}${item("analises", "Análises")}${item("ajustes", "Ajustes")}</nav>`;
 }
 function monthPicker() {
-  return `<div class="row"><button class="ghost" data-month="-1">‹</button>
+  return `<div class="row"><button class="ghost" data-month="-1" aria-label="Mês anterior">‹</button>
   <strong style="text-transform:capitalize">${monthName(cursor)}</strong>
-  <button class="ghost" data-month="1">›</button></div>`;
+  <button class="ghost" data-month="1" aria-label="Próximo mês">›</button></div>`;
+}
+function renderAuth(app) {
+  const creating = authMode === "signup";
+  app.innerHTML = `<div class="auth">
+  <h1>Finanças do Casal</h1>
+  <p class="muted">Conta conjunta + pessoal de cada um, sincronizado entre os dois celulares. A pessoal do outro continua privada.</p>
+  <section class="card">
+    <h2>${creating ? "Criar conta" : "Entrar"}</h2>
+    <label>E-mail<input id="auth-email" type="email" autocomplete="email" value="${esc(authEmail)}" placeholder="teu@email.com"></label>
+    <label>Senha<input id="auth-pass" type="password" autocomplete="${creating ? "new-password" : "current-password"}" placeholder="••••••••"></label>
+    ${authError ? `<p class="small neg">${esc(authError)}</p>` : ""}
+    ${authNotice ? `<p class="small pos">${esc(authNotice)}</p>` : ""}
+    <button id="auth-ok" style="width:100%">${creating ? "Criar conta" : "Entrar"}</button>
+    <p class="small muted" style="text-align:center;margin:14px 0 0">
+      ${creating ? "Já tens conta?" : "Ainda não tens conta?"}
+      <button class="link" id="auth-toggle">${creating ? "Entrar" : "Criar conta"}</button></p>
+  </section></div>`;
+  document.getElementById("auth-toggle").onclick = () => {
+    authMode = creating ? "login" : "signup"; authError = ""; authNotice = ""; render();
+  };
+  const submit = async () => {
+    const email = document.getElementById("auth-email").value.trim();
+    const password = document.getElementById("auth-pass").value;
+    authEmail = email; authError = ""; authNotice = "";
+    if (!email || !password) { authError = "Preenche e-mail e senha."; return render(); }
+    if (creating && password.length < 6) { authError = "Senha precisa ter pelo menos 6 caracteres."; return render(); }
+    const btn = document.getElementById("auth-ok"); btn.disabled = true; btn.textContent = "Um momento…";
+    try {
+      if (creating) {
+        const res = await authPost("/auth/v1/signup", { email, password });
+        if (res && res.user && Array.isArray(res.user.identities) && res.user.identities.length === 0) {
+          authMode = "login"; authError = "Esse e-mail já tem conta. Tenta entrar."; return render();
+        }
+        if (!saveSession(res)) {
+          authMode = "login";
+          authNotice = "Conta criada! Confirma o e-mail pelo link que chegou na tua caixa de entrada e depois entra aqui.";
+          return render();
+        }
+      } else {
+        const res = await authPost("/auth/v1/token?grant_type=password", { email, password });
+        if (!saveSession(res)) throw new Error("Não deu pra entrar. Tenta de novo.");
+      }
+      booting = true; render();
+      await loadProfileAndData();
+      booting = false; view = "inicio"; render();
+    } catch (e) {
+      booting = false;
+      if (session && !person && e.status !== 401) { fatalError = e.message; }
+      else { clearSession(); authError = e.message; }
+      render();
+    }
+  };
+  document.getElementById("auth-ok").onclick = submit;
+  document.getElementById("auth-pass").onkeydown = (e) => { if (e.key === "Enter") submit(); };
+}
+function renderClaim(app) {
+  app.innerHTML = `<div class="auth">
+  <h1>Quem és tu?</h1>
+  <p class="muted">Escolhe teu perfil e digita o <strong>código do casal</strong>.
+  O primeiro a entrar define o código (mínimo 6 caracteres); o outro usa o mesmo código pra entrar no mesmo casal.</p>
+  <div class="grid">
+    ${PEOPLE.map((p) => `<button class="choice ${claimPerson === p.id ? "on" : ""}" data-claim="${p.id}">
+      <span class="avatar">${p.name[0]}</span><strong>${p.name}</strong></button>`).join("")}
+  </div>
+  <section class="card">
+    <label>Código do casal<input id="claim-code" type="text" autocomplete="off" placeholder="Ex.: nosso-codigo-secreto"></label>
+    ${claimError ? `<p class="small neg">${esc(claimError)}</p>` : ""}
+    <button id="claim-ok" style="width:100%">Entrar como ${esc(personName(claimPerson))}</button>
+  </section>
+  <button class="ghost" id="claim-logout">Sair desta conta</button></div>`;
+  app.querySelectorAll("[data-claim]").forEach((b) => b.onclick = () => { claimPerson = b.dataset.claim; claimError = ""; render(); });
+  document.getElementById("claim-logout").onclick = logout;
+  document.getElementById("claim-ok").onclick = async () => {
+    const code = document.getElementById("claim-code").value.trim();
+    if (code.length < 6) { claimError = "O código do casal precisa ter pelo menos 6 caracteres."; return render(); }
+    const btn = document.getElementById("claim-ok"); btn.disabled = true; btn.textContent = "Um momento…";
+    try {
+      await api("/rest/v1/rpc/fc_claim_profile", { method: "POST", body: { p_person: claimPerson, p_code: code } });
+      booting = true; render();
+      await loadProfileAndData();
+      booting = false; view = "inicio"; render();
+      toast("Pronto, " + personName(person) + "! Dados sincronizados.");
+    } catch (e) {
+      booting = false; claimError = e.message; render();
+    }
+  };
+}
+async function logout() {
+  try {
+    if (session) await fetch(SUPABASE_URL + "/auth/v1/logout?scope=local", {
+      method: "POST",
+      headers: { apikey: SUPABASE_KEY, Authorization: "Bearer " + session.access_token },
+    });
+  } catch { /* sai local mesmo assim */ }
+  clearSession();
+  fatalError = ""; authError = ""; authNotice = ""; view = "inicio";
+  data = { accounts: [], tx: [], goals: [], contributions: [], budgets: {}, monthlyLimit: 0 };
+  render();
+}
+
+function accountRow(a) {
+  const isCard = a.kind === "cartao";
+  const invoice = isCard ? cardInvoice([a], data.tx) : null;
+  const value = isCard ? invoice.total : accountBalance(a, data.tx);
+  const pct = isCard && a.credit_limit ? Math.min(100, Math.round((value / a.credit_limit) * 100)) : 0;
+  return `<div class="tx"><div><strong>${esc(a.name)}</strong><br>
+    <span class="tag">${esc(KIND_LABEL[a.kind] || a.kind)}</span><span class="tag">${esc(ownerLabel(a))}</span>
+    ${a.bank ? `<span class="tag">${esc(a.bank)}</span>` : ""}
+    ${isCard && a.due_day ? `<span class="small muted">vence dia ${a.due_day}</span>` : ""}
+    ${isCard && a.credit_limit ? `<div class="bar"><i style="width:${pct}%"></i></div>
+      <span class="small muted">${pct}% do limite de ${brl(a.credit_limit)}</span>` : ""}
+    </div>
+    <div style="text-align:right"><span class="small muted">${isCard ? "Fatura em aberto" : "Saldo"}</span><br>
+    <strong class="${value < 0 ? "neg" : ""}">${brl(value)}</strong></div></div>`;
 }
 function viewHome() {
-  const t = totals(cursor);
-  const totalBalance = visibleAccounts().reduce((s, a) => s + balance(a.id), 0);
-  const limit = state.monthlyLimit;
+  const t = monthTotals(data.tx, cursor);
+  const byKind = balancesByKind(data.accounts, data.tx);
+  const invoice = cardInvoice(activeAccounts(), data.tx);
+  const receivable = companyReceivable(data.tx);
+  const hasCard = activeAccounts().some((a) => a.kind === "cartao");
+  const limit = data.monthlyLimit;
   const pct = limit ? Math.min(100, Math.round((t.spent / limit) * 100)) : 0;
-  const upcoming = myTx().filter((x) => x.type === "gasto" && x.status !== "pago")
-    .sort((a, b) => a.date.localeCompare(b.date)).slice(0, 5);
+  const upcoming = data.tx.filter((x) => x.type === "gasto" && x.status !== "pago" && isCountable(x))
+    .sort((a, b) => a.date.localeCompare(b.date)).slice(0, 6);
+  const kindSection = (kind, title) => {
+    const list = activeAccounts().filter((a) => a.kind === kind);
+    if (!list.length) return "";
+    return `<h3 class="section-head">${title}</h3>${list.map(accountRow).join("")}`;
+  };
   return `
-  <div class="row"><div><div class="muted small">Olá,</div><h1>${esc(personName(session))}</h1></div>
-  <div class="avatar">${esc(personName(session)[0])}</div></div>
+  <div class="row"><div><div class="muted small">Olá,</div><h1>${esc(personName(person))}</h1></div>
+  <div class="row"><button class="ghost small" id="refresh-data" title="Recarregar do servidor">↻ Atualizar</button>
+  <div class="avatar">${esc(personName(person)[0] || "?")}</div></div></div>
   ${alerts().map((a) => `<div class="card alert">${esc(a)}</div>`).join("")}
-  <section class="card hero">${monthPicker()}
-    <div class="muted small" style="margin-top:14px">Saldo das contas que tu vê</div>
-    <div class="big">${brl(totalBalance)}</div>
-    <div class="grid" style="margin-top:12px">
-      ${visibleAccounts().map((a) => `<div><div class="small muted">${esc(a.name)}</div><strong>${brl(balance(a.id))}</strong></div>`).join("")}
-      <div><div class="small muted">Pessoal do outro</div><strong>Privada</strong></div>
+  <section class="card hero">
+    <div class="muted small">Disponível (em mãos + bancos)</div>
+    <div class="big">${brl(byKind.disponivel)}</div>
+    <div class="grid3" style="margin-top:12px">
+      <div><div class="small muted">Em mãos</div><strong>${brl(byKind.maos)}</strong></div>
+      <div><div class="small muted">Nos bancos</div><strong>${brl(byKind.banco)}</strong></div>
+      <div><div class="small muted">Fatura do cartão</div><strong>${brl(byKind.cartao)}</strong></div>
     </div>
+    <p class="small muted" style="margin:12px 0 0">A conta pessoal do outro é privada e não aparece aqui.</p>
   </section>
-  <section class="card"><h2>Resumo do mês</h2>
+  <section class="card"><h2>Saldo por local</h2>
+    ${activeAccounts().length
+      ? kindSection("maos", "Em mãos") + kindSection("banco", "Bancos") + kindSection("cartao", "Cartões")
+      : `<p class="muted">Nenhum local ativo. Cria em Ajustes.</p>`}
+  </section>
+  <section class="card">${monthPicker()}
+    <h2 style="margin-top:14px">Resumo do mês</h2>
     <div class="row"><span>Gastos do mês</span><strong>${brl(t.spent)}</strong></div>
     ${limit ? `<div class="bar"><i style="width:${pct}%"></i></div>
-    <div class="small muted">${pct}% do limite · ainda pode gastar ${brl(Math.max(0, limit - t.spent))}</div>` : ""}
+    <div class="small muted">${pct}% do limite de ${brl(limit)} · ainda pode gastar ${brl(Math.max(0, limit - t.spent))}</div>` : ""}
     <div class="grid" style="margin-top:14px">
+      <div>↓ Entrou<br><strong>${brl(t.income)}</strong></div>
       <div>✓ Já pago<br><strong>${brl(t.paid)}</strong></div>
       <div>◷ A pagar<br><strong>${brl(t.pending)}</strong></div>
-      <div>↓ Entrou no mês<br><strong>${brl(t.income)}</strong></div>
       <div>♡ Sobrou<br><strong class="${t.leftover >= 0 ? "pos" : "neg"}">${brl(t.leftover)}</strong></div>
     </div>
+    <p class="small muted">Sem contar gastos da empresa (CTS) nem transferências entre locais.</p>
   </section>
+  ${hasCard || receivable.count ? `<section class="card"><h2>Cartão e empresa</h2>
+    ${hasCard ? `<div class="row"><span>Fatura pessoal/casa</span><strong>${brl(invoice.personal)}</strong></div>
+    <div class="row"><span>Fatura da empresa (CTS)</span><strong>${brl(invoice.company)}</strong></div>` : ""}
+    <div class="tx"><div><strong>A receber da CTS</strong><br>
+      <span class="small muted">${receivable.count} lançamento(s) da empresa ainda não reembolsado(s)</span></div>
+      <strong class="${receivable.total > 0 ? "warn" : ""}">${brl(receivable.total)}</strong></div>
+    ${receivable.count ? `<button id="company-paid" style="width:100%">Empresa pagou</button>
+    <p class="small muted">Marca esses lançamentos como reembolsados. A fatura do cartão continua pra pagar no banco normalmente.</p>` : ""}
+  </section>` : ""}
   <section class="card"><h2>Contas a pagar</h2>
     ${upcoming.length ? upcoming.map(txRow).join("") : `<p class="muted">Nada pendente. 🎉</p>`}
   </section>`;
 }
 function txRow(t) {
   const sign = t.type === "receita" ? "+" : "−";
+  const overdue = t.status !== "pago" && t.date < today() && isCountable(t);
   return `<div class="tx"><div><strong>${esc(t.description)}</strong><br>
-    <span class="tag">${esc(t.category || "Outros")}</span><span class="tag">${esc(accountName(t.account))}</span>
-    <span class="small muted">${t.date.split("-").reverse().join("/")}</span>
-    <span class="tag">${t.status === "pago" ? "Pago" : "A pagar"}</span></div>
+    <span class="tag">${esc(t.category)}</span><span class="tag">${esc(accountName(t.account_id))}</span>
+    <span class="tag ${t.scope === "empresa" ? "empresa" : ""}">${esc(SCOPE_LABEL[t.scope] || t.scope)}</span>
+    ${t.is_transfer ? `<span class="tag">Transferência</span>` : ""}
+    ${t.scope === "empresa" ? `<span class="tag ${t.reimbursed ? "ok" : "empresa"}">${t.reimbursed ? "Reembolsado" : "A receber da CTS"}</span>` : ""}
+    <span class="small muted">${fmtDate(t.date)}${t.created_by ? " · por " + esc(personName(t.created_by)) : ""}</span>
+    <span class="tag">${t.status === "pago" ? "Pago" : "A pagar"}</span>
+    ${overdue ? `<span class="tag empresa">Vencido</span>` : ""}</div>
     <div style="text-align:right"><strong class="${t.type === "receita" ? "pos" : ""}">${sign} ${brl(t.amount)}</strong><br>
-    ${t.status !== "pago" ? `<button class="ghost small" data-pay="${t.id}">Baixar</button>` : ""}
-    <button class="ghost small" data-edit="${t.id}">Editar</button></div></div>`;
+    ${t.status !== "pago" && !t.is_transfer ? `<button class="ghost small" data-pay="${esc(t.id)}">Baixar</button>` : ""}
+    <button class="ghost small" data-edit="${esc(t.id)}">Editar</button></div></div>`;
 }
 function viewTx() {
-  let list = monthTx(cursor).sort((a, b) => b.date.localeCompare(a.date));
-  if (filter.account !== "todas") list = list.filter((t) => t.account === filter.account);
+  let list = data.tx.filter((t) => monthOf(t.date) === cursor)
+    .sort((a, b) => b.date.localeCompare(a.date) || String(b.created_at || "").localeCompare(String(a.created_at || "")));
+  if (filter.account !== "todas") list = list.filter((t) => t.account_id === filter.account);
   if (filter.status !== "todas") list = list.filter((t) => t.status === filter.status);
-  if (filter.q) list = list.filter((t) => (t.description + t.category).toLowerCase().includes(filter.q.toLowerCase()));
-  const t = totals(cursor);
-  return `<h1>Gastos</h1><p class="muted">Entradas e saídas do mês.</p>
+  if (filter.scope !== "todas") list = list.filter((t) => t.scope === filter.scope);
+  if (filter.q) list = list.filter((t) =>
+    (t.description + " " + t.category + " " + accountName(t.account_id)).toLowerCase().includes(filter.q.toLowerCase()));
+  const t = monthTotals(data.tx, cursor);
+  const receivable = companyReceivable(data.tx.filter((x) => monthOf(x.date) === cursor));
+  const pill = (attr, id, label, current) =>
+    `<button class="pill ${current === id ? "on" : ""}" data-${attr}="${esc(id)}">${esc(label)}</button>`;
+  return `<h1>Gastos</h1><p class="muted">Entradas e saídas do mês, incluindo empresa e transferências (marcadas).</p>
   <section class="card hero">${monthPicker()}
-    <div class="row" style="margin-top:12px"><span>Total que saiu</span><strong class="big" style="font-size:26px">${brl(t.spent)}</strong></div>
+    <div class="row" style="margin-top:12px"><span>Total que saiu (casa + pessoal)</span><strong class="big" style="font-size:26px">${brl(t.spent)}</strong></div>
     <div class="grid3" style="margin-top:10px">
       <div class="small">Já pago<br><strong>${brl(t.paid)}</strong></div>
       <div class="small">A pagar<br><strong>${brl(t.pending)}</strong></div>
       <div class="small">Entrou<br><strong>${brl(t.income)}</strong></div>
-    </div></section>
-  <input id="q" type="search" placeholder="Buscar gasto…" value="${esc(filter.q)}">
+    </div>
+    ${receivable.count ? `<p class="small" style="margin:10px 0 0">Empresa (CTS) neste mês a receber: <strong>${brl(receivable.total)}</strong> — fora dos totais acima.</p>` : ""}
+  </section>
+  <input id="q" type="search" placeholder="Buscar lançamento…" value="${esc(filter.q)}">
   <div class="pills">
-    ${["todas", ...visibleAccounts().map((a) => a.id)].map((id) =>
-      `<button class="pill ${filter.account === id ? "on" : ""}" data-faccount="${id}">${id === "todas" ? "Todas as contas" : esc(accountName(id))}</button>`).join("")}
-    ${[["todas", "Todas"], ["pendente", "A pagar"], ["pago", "Pagas"]].map(([id, label]) =>
-      `<button class="pill ${filter.status === id ? "on" : ""}" data-fstatus="${id}">${label}</button>`).join("")}
+    ${pill("faccount", "todas", "Todos os locais", filter.account)}
+    ${activeAccounts().map((a) => pill("faccount", a.id, a.name, filter.account)).join("")}
   </div>
-  <section class="card">${list.length ? list.map(txRow).join("") : `<p class="muted">Nenhum lançamento neste mês.</p>`}</section>
-  <button class="ghost" id="transfer">Transferir entre contas</button>`;
+  <div class="pills">
+    ${pill("fstatus", "todas", "Todas", filter.status)}${pill("fstatus", "pendente", "A pagar", filter.status)}${pill("fstatus", "pago", "Pagas", filter.status)}
+    ${pill("fscope", "todas", "Todos os escopos", filter.scope)}${pill("fscope", "casa", "Casa", filter.scope)}${pill("fscope", "pessoal", "Pessoal", filter.scope)}${pill("fscope", "empresa", "Empresa CTS", filter.scope)}
+  </div>
+  <section class="card">${list.length ? list.map(txRow).join("") : `<p class="muted">Nenhum lançamento com esses filtros neste mês.</p>`}</section>
+  <button class="ghost" id="transfer">Transferir entre locais</button>`;
 }
 function viewGoals() {
-  const saved = state.goals.reduce((s, g) => s + g.saved, 0);
-  const target = state.goals.reduce((s, g) => s + g.target, 0);
+  const savedOf = (g) => goalSaved(data.contributions, g.id);
+  const saved = r2(data.goals.reduce((s, g) => s + savedOf(g), 0));
+  const target = r2(data.goals.reduce((s, g) => s + g.target, 0));
   return `<div class="row"><h1>Metas e desejos</h1><button id="new-goal">+ Nova meta</button></div>
   <p class="muted">Um pouco todo mês, até chegar lá.</p>
   <section class="card"><div class="grid3">
     <div class="small muted">JÁ GUARDADO<br><strong style="color:var(--text)">${brl(saved)}</strong></div>
     <div class="small muted">FALTA JUNTAR<br><strong style="color:var(--text)">${brl(Math.max(0, target - saved))}</strong></div>
-    <div class="small muted">METAS<br><strong style="color:var(--text)">${state.goals.length}</strong></div>
+    <div class="small muted">METAS<br><strong style="color:var(--text)">${data.goals.length}</strong></div>
   </div></section>
-  ${state.goals.map((g) => {
-    const pct = g.target ? Math.min(100, Math.round((g.saved / g.target) * 100)) : 0;
+  ${data.goals.map((g) => {
+    const savedG = savedOf(g);
+    const pct = g.target ? Math.min(100, Math.round((savedG / g.target) * 100)) : 0;
+    const history = data.contributions.filter((c) => c.goal_id === g.id).slice(0, 3);
     return `<section class="card"><div class="row"><h2>${esc(g.name)}</h2><span class="tag">${pct}%</span></div>
     <div class="bar"><i style="width:${pct}%"></i></div>
-    <div class="small muted">Guardado ${brl(g.saved)} de ${brl(g.target)}${g.deadline ? " · até " + g.deadline.split("-").reverse().join("/") : ""}</div>
-    ${(g.history || []).slice(-3).reverse().map((h) => `<div class="row small"><span>${h.date.split("-").reverse().join("/")}</span><span class="pos">+${brl(h.amount)}</span></div>`).join("")}
+    <div class="small muted">Guardado ${brl(savedG)} de ${brl(g.target)}${g.deadline ? " · até " + fmtDate(g.deadline) : ""}</div>
+    ${history.map((h) => `<div class="row small"><span>${fmtDate(h.date)}${h.created_by ? " · " + esc(personName(h.created_by)) : ""}</span><span class="pos">+${brl(h.amount)}</span></div>`).join("")}
     <div class="row wrap" style="margin-top:12px">
-      <button data-save-goal="${g.id}">Guardar</button>
-      <button class="ghost" data-edit-goal="${g.id}">Editar</button>
-      <button class="danger" data-del-goal="${g.id}">Apagar</button></div></section>`;
+      <button data-save-goal="${esc(g.id)}">Guardar</button>
+      <button class="ghost" data-edit-goal="${esc(g.id)}">Editar</button>
+      <button class="danger" data-del-goal="${esc(g.id)}">Apagar</button></div></section>`;
   }).join("") || `<section class="card"><p class="muted">Nenhuma meta ainda. Cria a primeira: reserva de emergência, viagem…</p></section>`}`;
 }
 function viewAnalysis() {
-  const cur = totals(cursor), prev = totals(shiftMonth(cursor, -1));
-  const byCat = {};
-  monthTx(cursor).filter((t) => t.type === "gasto").forEach((t) => { byCat[t.category] = (byCat[t.category] || 0) + t.amount; });
-  const cats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+  const cur = monthTotals(data.tx, cursor), prev = monthTotals(data.tx, shiftMonth(cursor, -1));
+  const cats = categoryTotals(data.tx, cursor);
   const max = cats.length ? cats[0][1] : 1;
+  const scopes = scopeTotals(data.tx, cursor);
+  const byAccount = {};
+  data.tx.filter((t) => monthOf(t.date) === cursor && t.type === "gasto" && isCountable(t))
+    .forEach((t) => { byAccount[t.account_id] = r2((byAccount[t.account_id] || 0) + t.amount); });
+  const accountRows = Object.entries(byAccount).sort((a, b) => b[1] - a[1]);
   const months = [5, 4, 3, 2, 1, 0].map((n) => shiftMonth(cursor, -n));
-  const maxMonth = Math.max(1, ...months.map((m) => totals(m).spent));
+  const maxMonth = Math.max(1, ...months.map((m) => monthTotals(data.tx, m).spent));
   const delta = (a, b) => b ? `${a >= b ? "▲" : "▼"} ${brl(Math.abs(a - b))} (${Math.round(Math.abs(a - b) / b * 100)}%) vs. mês anterior` : "sem mês anterior pra comparar";
-  return `<h1>Análises</h1><p class="muted">Para onde foi o dinheiro. E onde economizar.</p>
+  const receivable = companyReceivable(data.tx.filter((t) => monthOf(t.date) === cursor));
+  return `<h1>Análises</h1><p class="muted">Para onde foi o dinheiro. Empresa (CTS) e transferências ficam fora.</p>
   <section class="card">${monthPicker()}
     <div class="tx"><span>Entrou</span><strong>${brl(cur.income)}</strong></div>
     <div class="small muted">${delta(cur.income, prev.income)}</div>
     <div class="tx"><span>Saiu</span><strong>${brl(cur.spent)}</strong></div>
     <div class="small ${cur.spent > prev.spent ? "neg" : "pos"}">${delta(cur.spent, prev.spent)}</div>
     <div class="tx"><span>Resultado</span><strong class="${cur.leftover >= 0 ? "pos" : "neg"}">${brl(cur.leftover)}</strong></div>
+    <div class="grid" style="margin-top:12px">
+      <div class="small muted">Casa<br><strong style="color:var(--text)">${brl(scopes.casa)}</strong></div>
+      <div class="small muted">Pessoal<br><strong style="color:var(--text)">${brl(scopes.pessoal)}</strong></div>
+    </div>
+    ${receivable.count ? `<p class="small muted">A receber da CTS neste mês: ${brl(receivable.total)} (não entra nas contas acima).</p>` : ""}
   </section>
   <section class="card"><h2>Gastos por categoria</h2>
-    ${cats.length ? cats.map(([c, v]) => `<div class="row"><span>${esc(c)}</span><strong>${brl(v)}</strong></div>
+    ${cats.length ? cats.map(([c, v]) => `<div class="row"><span>${esc(c)}${data.budgets[c] ? ` <span class="small muted">/ ${brl(data.budgets[c])}</span>` : ""}</span><strong>${brl(v)}</strong></div>
       <div class="bar"><i style="width:${Math.round(v / max * 100)}%"></i></div>`).join("")
       : `<p class="muted">Sem gastos neste mês.</p>`}
   </section>
+  ${accountRows.length ? `<section class="card"><h2>Gastos por local</h2>
+    ${accountRows.map(([id, v]) => `<div class="row"><span>${esc(accountName(id))}</span><strong>${brl(v)}</strong></div>`).join("")}
+  </section>` : ""}
   <section class="card"><h2>Últimos 6 meses</h2>
-    ${months.map((m) => `<div class="row small"><span style="text-transform:capitalize">${monthName(m)}</span><span>${brl(totals(m).spent)}</span></div>
-      <div class="bar"><i style="width:${Math.round(totals(m).spent / maxMonth * 100)}%"></i></div>`).join("")}
+    ${months.map((m) => `<div class="row small"><span style="text-transform:capitalize">${monthName(m)}</span><span>${brl(monthTotals(data.tx, m).spent)}</span></div>
+      <div class="bar"><i style="width:${Math.round(monthTotals(data.tx, m).spent / maxMonth * 100)}%"></i></div>`).join("")}
   </section>`;
 }
 function viewSettings() {
+  const email = session && session.user ? session.user.email : "";
   return `<h1>Ajustes</h1>
-  <section class="card"><h2>Contas</h2>
-    ${visibleAccounts().map((a) => `<label>Saldo inicial — ${esc(a.name)} (R$)
-      <input type="number" step="0.01" data-initial="${a.id}" value="${state.initial[a.id] || 0}"></label>`).join("")}
-    <label>Limite mensal de gastos (R$, 0 = sem limite)
-      <input type="number" step="0.01" id="monthly-limit" value="${state.monthlyLimit || 0}"></label>
-    <button id="save-settings">Salvar ajustes</button>
+  <section class="card"><h2>Locais (contas)</h2>
+    ${data.accounts.map((a) => `<div class="tx"><div><strong>${esc(a.name)}</strong><br>
+      <span class="tag">${esc(KIND_LABEL[a.kind] || a.kind)}</span><span class="tag">${esc(ownerLabel(a))}</span>
+      ${a.bank ? `<span class="tag">${esc(a.bank)}</span>` : ""}
+      ${a.active === false ? `<span class="tag empresa">Desativado</span>` : ""}
+      <br><span class="small muted">${a.kind === "cartao"
+        ? "Fatura em aberto " + brl(cardInvoice([a], data.tx).total) + (a.credit_limit ? " · limite " + brl(a.credit_limit) : "") + (a.due_day ? " · vence dia " + a.due_day : "")
+        : "Saldo " + brl(accountBalance(a, data.tx))}</span></div>
+      <div class="row wrap" style="justify-content:flex-end">
+        <button class="ghost small" data-edit-account="${esc(a.id)}">Editar</button>
+        <button class="ghost small" data-toggle-account="${esc(a.id)}">${a.active === false ? "Reativar" : "Desativar"}</button>
+        <button class="danger small" data-del-account="${esc(a.id)}">Apagar</button>
+      </div></div>`).join("") || `<p class="muted">Nenhum local cadastrado.</p>`}
+    <button id="new-account" style="margin-top:12px">+ Novo local</button>
+    <p class="small muted">Só dá pra criar local conjunto ou teu (${esc(personName(person))}) — o pessoal do outro é privado.</p>
   </section>
-  <section class="card"><h2>Limite por categoria</h2>
-    ${CATEGORIES.map((c) => `<label>${c} (R$/mês)
-      <input type="number" step="0.01" data-budget="${c}" value="${state.budgets[c] || ""}" placeholder="sem limite"></label>`).join("")}
-    <button id="save-budgets">Salvar limites</button>
+  <section class="card"><h2>Limites</h2>
+    <label>Limite mensal de gastos (R$, 0 = sem limite)
+      <input id="monthly-limit" type="text" inputmode="decimal" value="${moneyInput(data.monthlyLimit || 0)}"></label>
+    <button id="save-monthly">Salvar limite mensal</button>
+    <h3 class="section-head">Limite por categoria (R$/mês)</h3>
+    ${allCategories().map((c) => `<label>${esc(c)}
+      <input type="text" inputmode="decimal" data-budget="${esc(c)}" value="${data.budgets[c] ? moneyInput(data.budgets[c]) : ""}" placeholder="sem limite"></label>`).join("")}
+    <button id="save-budgets">Salvar limites por categoria</button>
   </section>
   <section class="card"><h2>Dados</h2>
-    <div class="row wrap"><button class="ghost" id="demo">Ver com dados de exemplo</button>
-    <button class="ghost" id="export">Exportar backup (JSON)</button>
-    <button class="ghost" id="import-btn">Importar backup</button>
-    <input type="file" id="import" accept="application/json" hidden></div>
-    <p class="small muted">Nesta versão os dados ficam neste aparelho/navegador. Pra sincronizar entre os dois celulares, ver o caminho Supabase no README do repositório.</p>
+    <p class="small muted">Tudo sincroniza pelo servidor entre os dois celulares. O backup abaixo exporta só o que tu vês (sem a pessoal do outro).</p>
+    <div class="row wrap"><button class="ghost" id="refresh-data">↻ Atualizar agora</button>
+    <button class="ghost" id="export">Exportar backup (JSON)</button></div>
   </section>
-  <button class="danger" id="logout">Sair (${esc(personName(session))})</button>`;
+  <section class="card"><h2>Conta</h2>
+    <p class="small muted">Entrando como <strong style="color:var(--text)">${esc(personName(person))}</strong>${email ? " · " + esc(email) : ""}</p>
+    <button class="danger" id="logout">Sair</button>
+  </section>`;
 }
-function renderLogin(app) {
-  app.innerHTML = `<h1>Finanças do Casal</h1>
-  <p class="muted">Conta conjunta + pessoal de cada um. Quem está entrando?</p>
-  ${PEOPLE.map((p) => `<section class="card"><div class="row">
-    <div class="row"><div class="avatar">${p.name[0]}</div><strong>${p.name}</strong></div>
-    <button data-login="${p.id}">${state.pins[p.id] ? "Entrar" : "Criar PIN"}</button></div></section>`).join("")}`;
-  app.querySelectorAll("[data-login]").forEach((b) => b.onclick = () => pinModal(b.dataset.login));
-}
+
+/* ---------- modais ---------- */
 function modal(html) {
   const root = document.getElementById("modal-root");
   root.innerHTML = `<div class="modal"><div class="sheet">${html}</div></div>`;
-  root.querySelector(".modal").addEventListener("click", (e) => { if (e.target.classList.contains("modal")) closeModal(); });
+  root.querySelector(".modal").addEventListener("click", (e) => { if (e.target.classList.contains("modal") && !busy) closeModal(); });
   return root;
 }
 function closeModal() { document.getElementById("modal-root").innerHTML = ""; }
-function pinModal(person) {
-  const creating = !state.pins[person];
-  const root = modal(`<h2>${creating ? "Criar PIN" : "Entrar"} — ${personName(person)}</h2>
-    <label>PIN de 4 a 6 dígitos<input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="6"></label>
-    ${creating ? `<label>Repete o PIN<input id="pin2" type="password" inputmode="numeric" maxlength="6"></label>` : ""}
-    <p class="small neg" id="pin-err"></p>
-    <div class="row"><button class="ghost" id="cancel">Cancelar</button><button id="ok">${creating ? "Criar e entrar" : "Entrar"}</button></div>`);
+function confirmModal(title, text, okLabel, onOk, danger) {
+  const root = modal(`<h2>${esc(title)}</h2><p class="muted">${esc(text)}</p>
+    <div class="row"><button class="ghost" id="cancel">Cancelar</button>
+    <button class="${danger ? "danger" : ""}" id="ok">${esc(okLabel)}</button></div>`);
   root.querySelector("#cancel").onclick = closeModal;
-  root.querySelector("#ok").onclick = async () => {
-    const pin = root.querySelector("#pin").value.trim();
-    const err = root.querySelector("#pin-err");
-    if (!/^\d{4,6}$/.test(pin)) return err.textContent = "PIN precisa ter de 4 a 6 dígitos.";
-    if (creating && pin !== root.querySelector("#pin2").value.trim()) return err.textContent = "Os PINs não conferem.";
-    const hashed = await hashPin(pin, person);
-    if (creating) { state.pins[person] = hashed; save(); }
-    else if (state.pins[person] !== hashed) return err.textContent = "PIN incorreto.";
-    session = person; closeModal(); render();
-  };
+  root.querySelector("#ok").onclick = onOk;
+}
+function defaultAccount() {
+  const list = activeAccounts();
+  return list.find((a) => !a.owner_person && a.kind !== "cartao") || list.find((a) => a.kind !== "cartao") || list[0];
 }
 function txModal(existing) {
-  const t = existing || { type: "gasto", description: "", amount: "", category: "Alimentação", account: "conjunta", date: today(), status: "pago" };
+  if (existing && existing.is_transfer) return transferEditModal(existing);
+  const fallback = defaultAccount();
+  if (!existing && !fallback) return toast("Cria um local em Ajustes antes de lançar.", true);
+  const t = existing || { type: "gasto", description: "", amount: "", category: "Alimentação",
+    account_id: fallback.id, scope: fallback.owner_person ? "pessoal" : "casa",
+    date: today(), status: fallback.kind === "cartao" ? "pendente" : "pago", reimbursed: false };
+  const accounts = activeAccounts().some((a) => a.id === t.account_id) ? activeAccounts() : [...activeAccounts(), accountById(t.account_id)].filter(Boolean);
   const root = modal(`<h2>${existing ? "Editar" : "Registrar"} lançamento</h2>
     <label>Tipo<select id="f-type">
       <option value="gasto" ${t.type === "gasto" ? "selected" : ""}>Gasto</option>
       <option value="receita" ${t.type === "receita" ? "selected" : ""}>Receita</option></select></label>
     <label>Descrição<input id="f-desc" value="${esc(t.description)}" placeholder="Ex.: mercado, aluguel, salário"></label>
-    <label>Valor (R$)<input id="f-amount" type="number" step="0.01" min="0" value="${t.amount}"></label>
-    <label>Categoria<select id="f-cat">${CATEGORIES.map((c) => `<option ${c === t.category ? "selected" : ""}>${c}</option>`).join("")}</select></label>
-    <label>Conta<select id="f-account">${visibleAccounts().map((a) =>
-      `<option value="${a.id}" ${a.id === t.account ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select></label>
-    <label>Data<input id="f-date" type="date" value="${t.date}"></label>
+    <label>Valor (R$)<input id="f-amount" type="text" inputmode="decimal" value="${moneyInput(t.amount)}" placeholder="0,00"></label>
+    <label>Categoria<select id="f-cat">${allCategories().map((c) =>
+      `<option value="${esc(c)}" ${c === t.category ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></label>
+    <label>Conta / local<select id="f-account">${accounts.map((a) =>
+      `<option value="${esc(a.id)}" ${a.id === t.account_id ? "selected" : ""}>${esc(a.name)} (${esc(KIND_LABEL[a.kind] || a.kind)} · ${esc(ownerLabel(a))})</option>`).join("")}</select></label>
+    <label>Escopo<select id="f-scope">
+      <option value="casa" ${t.scope === "casa" ? "selected" : ""}>Casa</option>
+      <option value="pessoal" ${t.scope === "pessoal" ? "selected" : ""}>Pessoal</option>
+      <option value="empresa" ${t.scope === "empresa" ? "selected" : ""}>Empresa CTS (não conta no pessoal)</option></select></label>
+    <label class="check" id="f-reimbursed-row" ${t.scope === "empresa" ? "" : "hidden"}>
+      <input type="checkbox" id="f-reimbursed" ${t.reimbursed ? "checked" : ""}> Empresa já reembolsou</label>
+    <label>Data<input id="f-date" type="date" value="${esc(t.date)}"></label>
     <label>Situação<select id="f-status">
       <option value="pago" ${t.status === "pago" ? "selected" : ""}>Pago</option>
       <option value="pendente" ${t.status !== "pago" ? "selected" : ""}>A pagar</option></select></label>
+    <p class="small muted">No cartão, deixa “A pagar” até baixar a fatura — é assim que a fatura em aberto é calculada. Gasto da empresa fica como “a receber da CTS” até reembolsar.</p>
     <div class="row wrap">${existing ? `<button class="danger" id="del">Apagar</button>` : ""}
     <button class="ghost" id="cancel">Cancelar</button><button id="ok">Salvar</button></div>`);
-  root.querySelector("#cancel").onclick = closeModal;
-  if (existing) root.querySelector("#del").onclick = () => {
-    state.tx = state.tx.filter((x) => x.id !== existing.id); save(); closeModal(); render();
+  const scopeSel = root.querySelector("#f-scope");
+  scopeSel.onchange = () => { root.querySelector("#f-reimbursed-row").hidden = scopeSel.value !== "empresa"; };
+  root.querySelector("#f-account").onchange = (e) => {
+    const a = accountById(e.target.value);
+    if (a && scopeSel.value !== "empresa") scopeSel.value = a.owner_person ? "pessoal" : "casa";
+    if (a && a.kind === "cartao" && !existing) root.querySelector("#f-status").value = "pendente";
   };
+  root.querySelector("#cancel").onclick = closeModal;
+  if (existing) root.querySelector("#del").onclick = () =>
+    confirmModal("Apagar lançamento?", `"${existing.description}" (${brl(existing.amount)}) sai pra todo mundo que vê essa conta.`, "Apagar",
+      () => mutate(() => api("/rest/v1/fc_transactions?id=eq." + encodeURIComponent(existing.id), { method: "DELETE" }), "Lançamento apagado."), true);
   root.querySelector("#ok").onclick = () => {
-    const amount = parseFloat(root.querySelector("#f-amount").value);
+    const amount = parseAmount(root.querySelector("#f-amount").value);
     const description = root.querySelector("#f-desc").value.trim();
-    if (!description || !(amount > 0)) return alert("Preenche descrição e um valor maior que zero.");
-    const data = {
-      id: existing ? existing.id : uid(), type: root.querySelector("#f-type").value, description,
-      amount, category: root.querySelector("#f-cat").value, account: root.querySelector("#f-account").value,
-      date: root.querySelector("#f-date").value || today(), status: root.querySelector("#f-status").value,
-      createdBy: existing ? existing.createdBy : session,
+    if (!description || !(amount > 0)) return toast("Preenche descrição e um valor maior que zero.", true);
+    const scope = scopeSel.value;
+    const payload = {
+      account_id: root.querySelector("#f-account").value,
+      type: root.querySelector("#f-type").value, description, amount: r2(amount),
+      category: root.querySelector("#f-cat").value, scope,
+      date: root.querySelector("#f-date").value || today(),
+      status: root.querySelector("#f-status").value,
+      is_transfer: false, transfer_group: null,
+      reimbursed: scope === "empresa" && root.querySelector("#f-reimbursed").checked,
     };
-    if (existing) state.tx = state.tx.map((x) => x.id === existing.id ? data : x);
-    else state.tx.push(data);
-    save(); closeModal(); render();
+    mutate(() => existing
+      ? api("/rest/v1/fc_transactions?id=eq." + encodeURIComponent(existing.id), { method: "PATCH", body: payload })
+      : api("/rest/v1/fc_transactions", { method: "POST", body: { ...payload, created_by: person } }),
+      existing ? "Lançamento atualizado." : "Lançamento registrado.");
+  };
+}
+function transferEditModal(t) {
+  const root = modal(`<h2>Transferência</h2>
+    <p class="muted">${esc(t.description)} · ${fmtDate(t.date)}</p>
+    <label>Valor (R$)<input id="f-amount" type="text" inputmode="decimal" value="${moneyInput(t.amount)}"></label>
+    <label>Data<input id="f-date" type="date" value="${esc(t.date)}"></label>
+    <p class="small muted">Editar/apagar vale pros dois lados da transferência. Transferência não conta como gasto nem receita.</p>
+    <div class="row wrap"><button class="danger" id="del">Apagar transferência</button>
+    <button class="ghost" id="cancel">Cancelar</button><button id="ok">Salvar</button></div>`);
+  const group = t.transfer_group;
+  root.querySelector("#cancel").onclick = closeModal;
+  root.querySelector("#del").onclick = () =>
+    confirmModal("Apagar transferência?", "Os dois lados (saída e entrada) serão apagados.", "Apagar",
+      () => mutate(() => group
+        ? api("/rest/v1/fc_transactions?transfer_group=eq." + encodeURIComponent(group), { method: "DELETE" })
+        : api("/rest/v1/fc_transactions?id=eq." + encodeURIComponent(t.id), { method: "DELETE" }),
+        "Transferência apagada."), true);
+  root.querySelector("#ok").onclick = () => {
+    const amount = parseAmount(root.querySelector("#f-amount").value);
+    if (!(amount > 0)) return toast("Valor precisa ser maior que zero.", true);
+    const payload = { amount: r2(amount), date: root.querySelector("#f-date").value || t.date };
+    mutate(() => group
+      ? api("/rest/v1/fc_transactions?transfer_group=eq." + encodeURIComponent(group), { method: "PATCH", body: payload })
+      : api("/rest/v1/fc_transactions?id=eq." + encodeURIComponent(t.id), { method: "PATCH", body: payload }),
+      "Transferência atualizada.");
+  };
+}
+function transferModal() {
+  const list = activeAccounts();
+  if (list.length < 2) return toast("Precisa de pelo menos dois locais ativos pra transferir.", true);
+  const opts = list.map((a) => `<option value="${esc(a.id)}">${esc(a.name)} (${esc(KIND_LABEL[a.kind] || a.kind)} · ${esc(ownerLabel(a))})</option>`).join("");
+  const root = modal(`<h2>Transferir entre locais</h2>
+    <label>De<select id="t-from">${opts}</select></label>
+    <label>Para<select id="t-to">${opts}</select></label>
+    <label>Valor (R$)<input id="t-amount" type="text" inputmode="decimal" placeholder="0,00"></label>
+    <label>Data<input id="t-date" type="date" value="${today()}"></label>
+    <p class="small muted">Não conta como gasto nem receita nos resumos. Pra pagar a fatura do cartão, transfere do banco pro cartão e baixa os lançamentos da fatura.</p>
+    <div class="row"><button class="ghost" id="cancel">Cancelar</button><button id="ok">Transferir</button></div>`);
+  root.querySelector("#t-to").selectedIndex = 1;
+  root.querySelector("#cancel").onclick = closeModal;
+  root.querySelector("#ok").onclick = () => {
+    const from = root.querySelector("#t-from").value, to = root.querySelector("#t-to").value;
+    const amount = parseAmount(root.querySelector("#t-amount").value);
+    if (from === to || !(amount > 0)) return toast("Escolhe locais diferentes e um valor válido.", true);
+    const group = uuid();
+    const date = root.querySelector("#t-date").value || today();
+    const scope = (!accountById(from).owner_person || !accountById(to).owner_person) ? "casa" : "pessoal";
+    const base = { amount: r2(amount), category: "Outros", scope, date, status: "pago",
+      is_transfer: true, transfer_group: group, reimbursed: false, created_by: person };
+    mutate(() => api("/rest/v1/fc_transactions", { method: "POST", body: [
+      { ...base, account_id: from, type: "gasto", description: "Transferência para " + accountName(to) },
+      { ...base, account_id: to, type: "receita", description: "Transferência de " + accountName(from) },
+    ] }), "Transferência registrada.");
   };
 }
 function goalModal(existing) {
   const g = existing || { name: "", target: "", deadline: "" };
   const root = modal(`<h2>${existing ? "Editar" : "Nova"} meta</h2>
     <label>Nome<input id="g-name" value="${esc(g.name)}" placeholder="Ex.: reserva de emergência"></label>
-    <label>Valor alvo (R$)<input id="g-target" type="number" step="0.01" min="0" value="${g.target}"></label>
-    <label>Quer juntar até<input id="g-deadline" type="date" value="${g.deadline || ""}"></label>
+    <label>Valor alvo (R$)<input id="g-target" type="text" inputmode="decimal" value="${moneyInput(g.target)}" placeholder="0,00"></label>
+    <label>Quer juntar até<input id="g-deadline" type="date" value="${esc(g.deadline || "")}"></label>
     <div class="row"><button class="ghost" id="cancel">Cancelar</button><button id="ok">Salvar</button></div>`);
   root.querySelector("#cancel").onclick = closeModal;
   root.querySelector("#ok").onclick = () => {
     const name = root.querySelector("#g-name").value.trim();
-    const target = parseFloat(root.querySelector("#g-target").value);
-    if (!name || !(target > 0)) return alert("Preenche nome e valor alvo.");
-    const data = { id: existing ? existing.id : uid(), name, target,
-      deadline: root.querySelector("#g-deadline").value, saved: existing ? existing.saved : 0,
-      history: existing ? existing.history : [] };
-    if (existing) state.goals = state.goals.map((x) => x.id === existing.id ? data : x);
-    else state.goals.push(data);
-    save(); closeModal(); render();
+    const target = parseAmount(root.querySelector("#g-target").value);
+    if (!name || !(target > 0)) return toast("Preenche nome e valor alvo.", true);
+    const payload = { name, target: r2(target), deadline: root.querySelector("#g-deadline").value || null };
+    mutate(() => existing
+      ? api("/rest/v1/fc_goals?id=eq." + encodeURIComponent(existing.id), { method: "PATCH", body: payload })
+      : api("/rest/v1/fc_goals", { method: "POST", body: payload }),
+      existing ? "Meta atualizada." : "Meta criada.");
   };
 }
-function amountModal(title, onOk) {
-  const root = modal(`<h2>${esc(title)}</h2>
-    <label>Valor (R$)<input id="a-amount" type="number" step="0.01" min="0"></label>
+function contributionModal(goal) {
+  const root = modal(`<h2>Guardar em ${esc(goal.name)}</h2>
+    <label>Valor (R$)<input id="a-amount" type="text" inputmode="decimal" placeholder="0,00"></label>
+    <label>Data<input id="a-date" type="date" value="${today()}"></label>
     <div class="row"><button class="ghost" id="cancel">Cancelar</button><button id="ok">Confirmar</button></div>`);
   root.querySelector("#cancel").onclick = closeModal;
   root.querySelector("#ok").onclick = () => {
-    const v = parseFloat(root.querySelector("#a-amount").value);
-    if (!(v > 0)) return alert("Valor precisa ser maior que zero.");
-    onOk(v); save(); closeModal(); render();
+    const amount = parseAmount(root.querySelector("#a-amount").value);
+    if (!(amount > 0)) return toast("Valor precisa ser maior que zero.", true);
+    mutate(() => api("/rest/v1/fc_goal_contributions", { method: "POST", body: {
+      goal_id: goal.id, amount: r2(amount), date: root.querySelector("#a-date").value || today(), created_by: person } }),
+      "Guardado na meta.");
   };
 }
-function transferModal() {
-  const opts = visibleAccounts().map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
-  const root = modal(`<h2>Transferir entre contas</h2>
-    <label>De<select id="t-from">${opts}</select></label>
-    <label>Para<select id="t-to">${opts}</select></label>
-    <label>Valor (R$)<input id="t-amount" type="number" step="0.01" min="0"></label>
-    <p class="small muted">Não conta como gasto nem receita nos resumos.</p>
-    <div class="row"><button class="ghost" id="cancel">Cancelar</button><button id="ok">Transferir</button></div>`);
+function accountModal(existing) {
+  const a = existing || { name: "", kind: "banco", bank: "", owner_person: null,
+    initial_balance: 0, credit_limit: "", due_day: "" };
+  const root = modal(`<h2>${existing ? "Editar" : "Novo"} local</h2>
+    <label>Nome<input id="a-name" value="${esc(a.name)}" placeholder="Ex.: Nubank, Carteira, Cartão Itaú"></label>
+    <label>Tipo<select id="a-kind">
+      <option value="maos" ${a.kind === "maos" ? "selected" : ""}>Em mãos (dinheiro vivo)</option>
+      <option value="banco" ${a.kind === "banco" ? "selected" : ""}>Banco / conta</option>
+      <option value="cartao" ${a.kind === "cartao" ? "selected" : ""}>Cartão de crédito</option></select></label>
+    <label>Banco (opcional)<input id="a-bank" value="${esc(a.bank || "")}" placeholder="Ex.: Nubank, Itaú, Sicredi"></label>
+    <label>Dono<select id="a-owner">
+      <option value="" ${!a.owner_person ? "selected" : ""}>Conjunta (os dois veem)</option>
+      <option value="${esc(person)}" ${a.owner_person === person ? "selected" : ""}>Pessoal — ${esc(personName(person))} (só tu vês)</option></select></label>
+    <label>Saldo inicial (R$)<input id="a-initial" type="text" inputmode="decimal" value="${moneyInput(a.initial_balance)}"></label>
+    <div id="a-card-fields" ${a.kind === "cartao" ? "" : "hidden"}>
+      <label>Limite do cartão (R$, vazio = sem limite)<input id="a-credit" type="text" inputmode="decimal" value="${moneyInput(a.credit_limit)}"></label>
+      <label>Dia de vencimento da fatura (1–31)<input id="a-due" type="number" min="1" max="31" value="${a.due_day || ""}"></label>
+    </div>
+    <p class="small muted">Saldo inicial é o ponto de partida antes dos lançamentos do app. No cartão, normalmente 0.</p>
+    <div class="row"><button class="ghost" id="cancel">Cancelar</button><button id="ok">Salvar</button></div>`);
+  root.querySelector("#a-kind").onchange = (e) => { root.querySelector("#a-card-fields").hidden = e.target.value !== "cartao"; };
   root.querySelector("#cancel").onclick = closeModal;
   root.querySelector("#ok").onclick = () => {
-    const from = root.querySelector("#t-from").value, to = root.querySelector("#t-to").value;
-    const amount = parseFloat(root.querySelector("#t-amount").value);
-    if (from === to || !(amount > 0)) return alert("Escolhe contas diferentes e um valor válido.");
-    state.tx.push(
-      { id: uid(), type: "gasto", description: "Transferência para " + accountName(to), amount, category: "Outros", account: from, date: today(), status: "pago", transfer: true, createdBy: session },
-      { id: uid(), type: "receita", description: "Transferência de " + accountName(from), amount, category: "Outros", account: to, date: today(), status: "pago", transfer: true, createdBy: session });
-    save(); closeModal(); render();
+    const name = root.querySelector("#a-name").value.trim();
+    const kind = root.querySelector("#a-kind").value;
+    const initial = parseAmount(root.querySelector("#a-initial").value || "0");
+    const creditRaw = root.querySelector("#a-credit").value.trim();
+    const credit = creditRaw ? parseAmount(creditRaw) : null;
+    const dueRaw = root.querySelector("#a-due").value.trim();
+    const due = dueRaw ? Number(dueRaw) : null;
+    if (!name) return toast("Dá um nome pro local.", true);
+    if (Number.isNaN(initial)) return toast("Saldo inicial inválido.", true);
+    if (kind === "cartao" && credit !== null && !(credit >= 0)) return toast("Limite do cartão inválido.", true);
+    if (kind === "cartao" && due !== null && !(due >= 1 && due <= 31)) return toast("Dia de vencimento precisa ser de 1 a 31.", true);
+    const payload = {
+      name, kind, bank: root.querySelector("#a-bank").value.trim() || null,
+      owner_person: root.querySelector("#a-owner").value || null,
+      initial_balance: r2(initial),
+      credit_limit: kind === "cartao" ? credit : null,
+      due_day: kind === "cartao" ? due : null,
+    };
+    mutate(() => existing
+      ? api("/rest/v1/fc_accounts?id=eq." + encodeURIComponent(existing.id), { method: "PATCH", body: payload })
+      : api("/rest/v1/fc_accounts", { method: "POST", body: { ...payload, active: true,
+          sort: data.accounts.reduce((m, x) => Math.max(m, x.sort || 0), 0) + 1 } }),
+      existing ? "Local atualizado." : "Local criado.");
   };
 }
-function loadDemo() {
-  const m = monthOf(today());
-  const demo = [
-    ["receita", "Salário", 4500, "Trabalho", "conjunta", m + "-05", "pago"],
-    ["gasto", "Aluguel", 950, "Moradia", "conjunta", m + "-05", "pago"],
-    ["gasto", "Mercado", 640, "Alimentação", "conjunta", m + "-12", "pago"],
-    ["gasto", "Assinaturas", 150, "Assinaturas", "conjunta", m + "-20", "pendente"],
-    ["gasto", "Combustível", 162, "Transporte", session, m + "-18", "pago"],
-  ].map(([type, description, amount, category, account, date, status]) =>
-    ({ id: uid(), type, description, amount, category, account, date, status, demo: true, createdBy: session }));
-  state.tx = state.tx.filter((t) => !t.demo).concat(demo);
-  if (!state.goals.some((g) => g.demo))
-    state.goals.push({ id: uid(), name: "Reserva de emergência (exemplo)", target: 6000, saved: 2400, deadline: "", demo: true, history: [{ date: today(), amount: 600 }] });
-  save(); view = "inicio"; render();
+
+/* ---------- ações ---------- */
+async function upsertSetting(key, value) {
+  const updated = await api("/rest/v1/fc_settings?key=eq." + encodeURIComponent(key),
+    { method: "PATCH", body: { value } });
+  if (!updated || !updated.length)
+    await api("/rest/v1/fc_settings", { method: "POST", body: { key, value } });
+}
+async function saveBudgets(inputs) {
+  for (const input of inputs) {
+    const category = input.dataset.budget;
+    const value = input.value.trim() ? parseAmount(input.value) : 0;
+    if (Number.isNaN(value) || value < 0) throw new Error("Limite inválido em " + category + ".");
+    if (r2(value) === r2(data.budgets[category] || 0)) continue;
+    if (!value) {
+      await api("/rest/v1/fc_budgets?category=eq." + encodeURIComponent(category), { method: "DELETE" });
+    } else {
+      const updated = await api("/rest/v1/fc_budgets?category=eq." + encodeURIComponent(category),
+        { method: "PATCH", body: { monthly_limit: r2(value) } });
+      if (!updated || !updated.length)
+        await api("/rest/v1/fc_budgets", { method: "POST", body: { category, monthly_limit: r2(value) } });
+    }
+  }
 }
 function bind() {
   document.querySelectorAll("[data-view]").forEach((b) => b.onclick = () => { view = b.dataset.view; render(); });
   document.querySelectorAll("[data-month]").forEach((b) => b.onclick = () => { cursor = shiftMonth(cursor, Number(b.dataset.month)); render(); });
   const fab = document.getElementById("fab"); if (fab) fab.onclick = () => txModal(null);
-  document.querySelectorAll("[data-pay]").forEach((b) => b.onclick = () => {
-    const t = state.tx.find((x) => x.id === b.dataset.pay); if (t) { t.status = "pago"; save(); render(); }
-  });
+  document.querySelectorAll("[data-pay]").forEach((b) => b.onclick = () =>
+    mutate(() => api("/rest/v1/fc_transactions?id=eq." + encodeURIComponent(b.dataset.pay),
+      { method: "PATCH", body: { status: "pago" } }), "Baixa feita.", { close: false }));
   document.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () =>
-    txModal(state.tx.find((x) => x.id === b.dataset.edit)));
+    txModal(data.tx.find((x) => x.id === b.dataset.edit)));
+  const companyPaid = document.getElementById("company-paid");
+  if (companyPaid) companyPaid.onclick = () => {
+    const receivable = companyReceivable(data.tx);
+    confirmModal("Empresa pagou?",
+      `Marcar ${receivable.count} lançamento(s) da CTS, somando ${brl(receivable.total)}, como reembolsados? Eles saem do “a receber da CTS”.`,
+      "Sim, empresa pagou",
+      () => mutate(() => api("/rest/v1/fc_transactions?id=in.(" + receivable.items.map((t) => t.id).join(",") + ")",
+        { method: "PATCH", body: { reimbursed: true } }), "Reembolso da CTS registrado."));
+  };
   document.querySelectorAll("[data-faccount]").forEach((b) => b.onclick = () => { filter.account = b.dataset.faccount; render(); });
   document.querySelectorAll("[data-fstatus]").forEach((b) => b.onclick = () => { filter.status = b.dataset.fstatus; render(); });
+  document.querySelectorAll("[data-fscope]").forEach((b) => b.onclick = () => { filter.scope = b.dataset.fscope; render(); });
   const q = document.getElementById("q");
   if (q) q.oninput = () => { filter.q = q.value; const pos = q.selectionStart; render();
     const nq = document.getElementById("q"); nq.focus(); nq.setSelectionRange(pos, pos); };
   const tr = document.getElementById("transfer"); if (tr) tr.onclick = transferModal;
   const ng = document.getElementById("new-goal"); if (ng) ng.onclick = () => goalModal(null);
-  document.querySelectorAll("[data-save-goal]").forEach((b) => b.onclick = () => {
-    const g = state.goals.find((x) => x.id === b.dataset.saveGoal);
-    amountModal("Guardar em " + g.name, (v) => { g.saved += v; (g.history = g.history || []).push({ date: today(), amount: v }); });
-  });
+  document.querySelectorAll("[data-save-goal]").forEach((b) => b.onclick = () =>
+    contributionModal(data.goals.find((x) => x.id === b.dataset.saveGoal)));
   document.querySelectorAll("[data-edit-goal]").forEach((b) => b.onclick = () =>
-    goalModal(state.goals.find((x) => x.id === b.dataset.editGoal)));
+    goalModal(data.goals.find((x) => x.id === b.dataset.editGoal)));
   document.querySelectorAll("[data-del-goal]").forEach((b) => b.onclick = () => {
-    if (confirm("Apagar esta meta?")) { state.goals = state.goals.filter((x) => x.id !== b.dataset.delGoal); save(); render(); }
+    const g = data.goals.find((x) => x.id === b.dataset.delGoal);
+    confirmModal("Apagar meta?", `"${g.name}" e o histórico de guardados dela serão apagados.`, "Apagar",
+      () => mutate(async () => {
+        try {
+          await api("/rest/v1/fc_goals?id=eq." + encodeURIComponent(g.id), { method: "DELETE" });
+        } catch {
+          // sem cascade no banco: apaga as contribuições e tenta a meta de novo
+          await api("/rest/v1/fc_goal_contributions?goal_id=eq." + encodeURIComponent(g.id), { method: "DELETE" });
+          await api("/rest/v1/fc_goals?id=eq." + encodeURIComponent(g.id), { method: "DELETE" });
+        }
+      }, "Meta apagada."), true);
   });
-  const ss = document.getElementById("save-settings");
-  if (ss) ss.onclick = () => {
-    document.querySelectorAll("[data-initial]").forEach((i) => state.initial[i.dataset.initial] = parseFloat(i.value) || 0);
-    state.monthlyLimit = parseFloat(document.getElementById("monthly-limit").value) || 0;
-    save(); render();
+  const na = document.getElementById("new-account"); if (na) na.onclick = () => accountModal(null);
+  document.querySelectorAll("[data-edit-account]").forEach((b) => b.onclick = () =>
+    accountModal(accountById(b.dataset.editAccount)));
+  document.querySelectorAll("[data-toggle-account]").forEach((b) => b.onclick = () => {
+    const a = accountById(b.dataset.toggleAccount);
+    mutate(() => api("/rest/v1/fc_accounts?id=eq." + encodeURIComponent(a.id),
+      { method: "PATCH", body: { active: a.active === false } }),
+      a.active === false ? "Local reativado." : "Local desativado.", { close: false });
+  });
+  document.querySelectorAll("[data-del-account]").forEach((b) => b.onclick = () => {
+    const a = accountById(b.dataset.delAccount);
+    confirmModal("Apagar local?",
+      `"${a.name}" será apagado. Se tiver lançamentos, o servidor bloqueia — nesse caso desativa o local.`, "Apagar",
+      () => mutate(() => api("/rest/v1/fc_accounts?id=eq." + encodeURIComponent(a.id), { method: "DELETE" }),
+        "Local apagado."), true);
+  });
+  const sm = document.getElementById("save-monthly");
+  if (sm) sm.onclick = () => {
+    const value = parseAmount(document.getElementById("monthly-limit").value || "0");
+    if (Number.isNaN(value) || value < 0) return toast("Limite mensal inválido.", true);
+    mutate(() => upsertSetting("monthly_limit", r2(value)), "Limite mensal salvo.", { close: false });
   };
   const sb = document.getElementById("save-budgets");
-  if (sb) sb.onclick = () => {
-    document.querySelectorAll("[data-budget]").forEach((i) => state.budgets[i.dataset.budget] = parseFloat(i.value) || 0);
-    save(); render();
-  };
-  const demo = document.getElementById("demo"); if (demo) demo.onclick = loadDemo;
+  if (sb) sb.onclick = () =>
+    mutate(() => saveBudgets([...document.querySelectorAll("[data-budget]")]), "Limites salvos.", { close: false });
   const exp = document.getElementById("export");
   if (exp) exp.onclick = () => {
+    const payload = { exported_at: new Date().toISOString(), person,
+      accounts: data.accounts, transactions: data.tx, goals: data.goals,
+      goal_contributions: data.contributions, budgets: data.budgets, monthly_limit: data.monthlyLimit };
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: "application/json" }));
-    a.download = "financas-casal-backup.json"; a.click(); URL.revokeObjectURL(a.href);
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
+    a.download = "financas-casal-" + today() + ".json"; a.click(); URL.revokeObjectURL(a.href);
+    toast("Backup exportado (só o que tu vês).");
   };
-  const impBtn = document.getElementById("import-btn"), imp = document.getElementById("import");
-  if (impBtn) impBtn.onclick = () => imp.click();
-  if (imp) imp.onchange = async () => {
-    try {
-      const data = JSON.parse(await imp.files[0].text());
-      if (!data || !Array.isArray(data.tx)) throw new Error("formato");
-      state = Object.assign(emptyState(), data); save(); render();
-    } catch { alert("Arquivo de backup inválido."); }
-  };
+  document.querySelectorAll("#refresh-data").forEach((b) => b.onclick = () =>
+    mutate(async () => {}, "Dados atualizados.", { close: false }));
   const out = document.getElementById("logout");
-  if (out) out.onclick = () => { session = null; view = "inicio"; render(); };
+  if (out) out.onclick = logout;
 }
-/* Transferências não entram nos totais do mês */
-const _monthTx = monthTx;
-monthTx = function (m) { return _monthTx(m).filter((t) => !t.transfer); };
 
-if (typeof module !== "undefined") module.exports = { totals, shiftMonth, monthOf, emptyState };
-if (typeof document !== "undefined") render();
+/* ---------- boot ---------- */
+async function boot() {
+  booting = true; fatalError = ""; render();
+  restoreSession();
+  if (!session) { booting = false; render(); return; }
+  try {
+    await ensureFresh();
+    await loadProfileAndData();
+    booting = false; render();
+  } catch (e) {
+    booting = false;
+    if (e.status === 401) { clearSession(); authError = "Sessão expirada. Entra de novo, por favor."; }
+    else fatalError = e.message || "Não deu pra carregar os dados.";
+    render();
+  }
+}
+if (typeof module !== "undefined") module.exports = {
+  monthTotals, totals: monthTotals, accountBalance, cardInvoice, companyReceivable,
+  balancesByKind, categoryTotals, scopeTotals, goalSaved, isCountable,
+  parseAmount, shiftMonth, monthOf,
+};
+if (typeof document !== "undefined") {
+  boot();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && person && !busy && Date.now() - lastLoad > 60000)
+      loadData().then(render).catch(() => { /* mantém o que está na tela */ });
+  });
+}

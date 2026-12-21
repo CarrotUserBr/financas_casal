@@ -1,36 +1,34 @@
 # Finanças do Casal
 
-App de finanças pessoais do Pablo e da Viih, inspirado nos apps pessoais que circulam no Threads: visual escuro com roxo, resumo do mês, gastos, contas a pagar, metas e análises.
+App de finanças do Pablo e da Viih: visual escuro com roxo, resumo do mês, gastos, metas e análises — **sincronizado** entre os dois celulares via Supabase.
 
-## Como funciona
+Publicado em https://carrotuserbr.github.io/financas_casal/
 
-- **2 usuários** — Pablo e Viih, cada um com seu PIN (guardado só como hash SHA-256, nunca em texto puro).
-- **3 contas** — conjunta (os dois veem e lançam), pessoal do Pablo e pessoal da Viih. A conta pessoal do outro aparece apenas como "Privada": sem saldo e sem lançamentos.
-- **Início** — saldo das contas visíveis, resumo do mês (já pago, a pagar, entrou, sobrou), limite mensal de gastos e contas a pagar com baixa num toque. Avisos de categoria perto do limite e de contas vencidas.
-- **Gastos** — busca, filtro por conta e por situação, transferência entre contas (aporte pra conjunta não conta como gasto nem receita).
-- **Metas** — valor alvo, guardado, progresso e histórico de aportes.
-- **Análises** — comparação com o mês anterior, gastos por categoria e últimos 6 meses.
-- **Ajustes** — saldo inicial das contas, limite mensal, limite por categoria, dados de exemplo, exportar/importar backup em JSON.
+## Como entrar (primeiro acesso)
 
-## Rodar
+1. Abrir o link, tocar em **Criar conta** e cadastrar e-mail + senha (cada um a sua).
+2. Escolher quem é (**Pablo** ou **Viih**) e informar o **código do casal** (mínimo 6 caracteres). O primeiro a entrar define o código; o outro precisa usar o mesmo — combinem entre vocês, não vai no chat com o Muse.
+3. Confirmar o e-mail se o Supabase pedir, e entrar. A sessão fica salva no aparelho.
 
-É HTML/CSS/JS puro, sem build. Abrir `index.html` ou publicar com GitHub Pages (Settings → Pages → branch `main`, pasta raiz). URL esperada: `https://carrotuserbr.github.io/financas-casal/`.
+## Contas e onde o dinheiro está
 
-## Persistência — estado atual e caminho Supabase
+- **Locais** separados: dinheiro **em mãos**, **Pix/banco** (com nome do banco) e **cartão de crédito** (limite e dia de vencimento). Dá pra criar, renomear e ajustar saldo inicial nos Ajustes.
+- **Conjunta** (os dois veem e lançam) e **pessoal** de cada um. A pessoal do outro é invisível de verdade: o RLS do Supabase não entrega nem saldo nem lançamentos.
+- **Cartão com parte da empresa**: ao lançar no cartão, o escopo pode ser **Casa**, **Pessoal** ou **Empresa (CTS)**. Gasto da empresa **não** conta como gasto pessoal nem entra nos totais/limites — aparece como **"A receber da CTS"** até marcar **"Empresa pagou"** (reembolso). A fatura mostra separado: parte pessoal/casa × parte da empresa.
 
-Nesta versão os dados ficam no `localStorage` do navegador de cada aparelho. Isso significa: funciona offline e sem conta, mas **não sincroniza** entre o celular do Pablo e o da Viih, e limpar os dados do navegador apaga os lançamentos (usar Exportar backup nos Ajustes).
+## Lançamentos pelo Muse (comprovantes/extratos)
 
-Para sincronizar de verdade, o caminho planejado é o Supabase, em projeto/tabelas próprios — **sem misturar com o banco do sistema de gestão** (Aceguá Security/CTS):
+O Pablo manda foto de comprovante/print de Pix/extrato no WhatsApp e o Muse lança direto no banco (via conector Supabase, `created_by = 'muse'`), na conta/local e escopo certos, conferindo duplicidade antes. Aparece pros dois na hora. Se não der pra saber a conta, ele pergunta antes.
 
-1. Criar um projeto Supabase novo (ex.: `financas-casal`) ou, no mínimo, tabelas com prefixo `fc_` num schema separado. Não reaproveitar tabelas do sistema de gestão.
-2. Aplicar `supabase/schema.sql` deste repositório: tabelas `fc_profiles`, `fc_accounts`, `fc_transactions`, `fc_goals`, `fc_goal_contributions`, `fc_budgets`, com RLS ativado.
-3. Criar os dois usuários no Supabase Auth (e-mail + senha) e ligar cada um ao seu perfil (`pablo`/`viih`). As políticas de RLS garantem no servidor que cada um só lê a conta conjunta e a própria pessoal — a privacidade deixa de depender só da tela.
-4. No front, trocar a camada `load()`/`save()` de `assets/app.js` por chamadas ao Supabase (anon key pública + RLS; nunca expor a service role key).
-5. Migrar os dados atuais exportando o backup JSON nos Ajustes e importando na primeira versão sincronizada.
+## Banco de dados
 
-Decisões pendentes antes dessa etapa: projeto Supabase novo vs. schema separado no projeto existente, e-mails de login dos dois. Por isso a migration **não** foi aplicada automaticamente.
+- Tabelas `fc_*` no projeto Supabase existente (Acegua-Security), isoladas das tabelas do sistema de gestão, todas com RLS. Schema em `supabase/schema.sql`; migration `financas_casal_fc_tables` aplicada em 20/12/2026.
+- Login: Supabase Auth (e-mail+senha). Perfil `pablo`/`viih` reivindicado uma única vez via função `fc_claim_profile`, protegida pelo código do casal (guardado só como hash).
+- O front usa a publishable key pública + RLS. Nunca expor service role key.
 
-## Testes
+## Rodar / testes
+
+HTML/CSS/JS puro, sem build. GitHub Pages a partir da branch `main`, raiz.
 
 ```sh
 node --check assets/app.js
