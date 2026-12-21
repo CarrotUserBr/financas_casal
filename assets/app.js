@@ -7,7 +7,7 @@
 
 const SUPABASE_URL = "https://vsynebbxtonblnqcuhwh.supabase.co";
 const SUPABASE_KEY = "sb_publishable_wUMFRYom0pc-LvZQkGL5lw_ELnpKcO5"; // publishable: pública por design
-const SESSION_KEY = "financas-casal-session-v3";
+const SESSION_KEY = "financas-casal-session-v4";
 const PEOPLE = [{ id: "pablo", name: "Pablo" }, { id: "viih", name: "Viih" }];
 const CATEGORIES = ["Moradia", "Alimentação", "Transporte", "Saúde", "Lazer", "Assinaturas", "Compras", "Trabalho", "Outros"];
 const KIND_LABEL = { maos: "Em mãos", banco: "Banco", cartao: "Cartão" };
@@ -126,9 +126,8 @@ const allCategories = () => [...new Set([...CATEGORIES, ...Object.keys(data.budg
 function friendlyError(payload, status) {
   const raw = (payload && (payload.message || payload.msg || payload.error_description || payload.error)) || "";
   const m = String(raw).toLowerCase();
-  if (m.includes("invalid login credentials")) return "PIN ou código do casal incorretos.";
-  if (m.includes("pin já definido") || m.includes("pin ja definido")) return "Esse perfil já tem PIN. Entra com o PIN e o código do casal.";
-  if (m.includes("código do casal incorreto") || m.includes("codigo do casal incorreto")) return "Código do casal incorreto.";
+  if (m.includes("invalid login credentials")) return "PIN incorreto.";
+  if (m.includes("pin já definido") || m.includes("pin ja definido")) return "Esse perfil já tem PIN. Entra com o teu PIN.";
   if (m.includes("pin inválido") || m.includes("pin invalido")) return "PIN precisa ter de 4 a 6 números.";
   if (m.includes("already registered") || m.includes("already exists") && m.includes("user"))
     return "Esse e-mail já tem conta. Tenta entrar em vez de criar.";
@@ -139,8 +138,6 @@ function friendlyError(payload, status) {
   if (m.includes("rate limit") || status === 429) return "Muitas tentativas seguidas. Espera um pouquinho e tenta de novo.";
   if (m.includes("already") && (m.includes("claim") || m.includes("profile") || m.includes("person") || m.includes("taken")))
     return "Esse perfil já foi escolhido por outra conta. Se és tu, entra com o e-mail que usaste da primeira vez.";
-  if (m.includes("code") && (m.includes("invalid") || m.includes("wrong") || m.includes("incorrect") || m.includes("mismatch")))
-    return "Código do casal incorreto. É o mesmo código que o primeiro a entrar definiu.";
   if (m.includes("foreign key"))
     return "Não deu pra apagar: ainda há lançamentos ligados a isso. Desativa o local em vez de apagar.";
   if (m.includes("check constraint") || m.includes("violates"))
@@ -338,8 +335,8 @@ function monthPicker() {
   <strong style="text-transform:capitalize">${monthName(cursor)}</strong>
   <button class="ghost" data-month="1" aria-label="Próximo mês">›</button></div>`;
 }
-async function derivePassword(personId, pin, code) {
-  const raw = new TextEncoder().encode(`financas-casal:v1:${personId}:${pin}:${code}`);
+async function derivePassword(personId, pin) {
+  const raw = new TextEncoder().encode(`financas-casal:v2:${personId}:${pin}`);
   const digest = await crypto.subtle.digest("SHA-256", raw);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -350,19 +347,16 @@ async function fetchSetupStatus() {
 }
 function renderAuth(app) {
   const pinSet = setupStatus ? !!setupStatus[authPerson] : null;
-  const householdSet = setupStatus ? !!setupStatus.household : null;
   app.innerHTML = `<div class="auth">
   <h1>Finanças do Casal</h1>
-  <p class="muted">Escolhe quem és tu, digita teu PIN e o código do casal.
-  ${householdSet === false ? "O primeiro a entrar define o código do casal; o outro usa o mesmo." :
-    pinSet === false ? "Primeira vez neste perfil: o PIN que digitares fica sendo o teu." : ""}</p>
+  <p class="muted">Escolhe quem és tu e digita teu PIN.
+  ${pinSet === false ? "Primeira vez neste perfil: o PIN que digitares fica sendo o teu." : ""}</p>
   <div class="grid">
     ${PEOPLE.map((p) => `<button class="choice ${authPerson === p.id ? "on" : ""}" data-person="${p.id}">
       <span class="avatar">${p.name[0]}</span><strong>${p.name}</strong></button>`).join("")}
   </div>
   <section class="card">
     <label>Teu PIN (4 a 6 números)<input id="auth-pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="••••"></label>
-    <label>Código do casal<input id="auth-code" type="password" autocomplete="off" placeholder="código combinado entre vocês"></label>
     ${authError ? `<p class="small neg">${esc(authError)}</p>` : ""}
     <button id="auth-ok" style="width:100%">${pinSet === false ? "Criar PIN e entrar" : "Entrar"} como ${esc(personName(authPerson))}</button>
     <p class="small muted" style="text-align:center;margin:14px 0 0">Sem e-mail, sem confirmação. A conta pessoal do outro continua privada.</p>
@@ -370,17 +364,15 @@ function renderAuth(app) {
   app.querySelectorAll("[data-person]").forEach((b) => b.onclick = () => { authPerson = b.dataset.person; authError = ""; render(); });
   const submit = async () => {
     const pin = document.getElementById("auth-pin").value.trim();
-    const code = document.getElementById("auth-code").value.trim();
     authError = "";
     if (!/^\d{4,6}$/.test(pin)) { authError = "PIN precisa ter de 4 a 6 números."; return render(); }
-    if (code.length < 6) { authError = "O código do casal precisa ter pelo menos 6 caracteres."; return render(); }
     const btn = document.getElementById("auth-ok"); btn.disabled = true; btn.textContent = "Um momento…";
     try {
-      const derived = await derivePassword(authPerson, pin, code);
+      const derived = await derivePassword(authPerson, pin);
       const status = await fetchSetupStatus();
       if (status && !status[authPerson]) {
         await authPost("/rest/v1/rpc/fc_setup_pin",
-          { p_person: authPerson, p_pin: pin, p_code: code, p_derived: derived });
+          { p_person: authPerson, p_pin: pin, p_derived: derived });
       }
       const res = await authPost("/auth/v1/token?grant_type=password",
         { email: authPerson + "@financas-casal.invalid", password: derived });
@@ -395,7 +387,7 @@ function renderAuth(app) {
     }
   };
   document.getElementById("auth-ok").onclick = submit;
-  document.getElementById("auth-code").onkeydown = (e) => { if (e.key === "Enter") submit(); };
+  document.getElementById("auth-pin").onkeydown = (e) => { if (e.key === "Enter") submit(); };
 }
 async function logout() {
   try {
@@ -632,7 +624,7 @@ function viewSettings() {
     <button class="ghost" id="export">Exportar backup (JSON)</button></div>
   </section>
   <section class="card"><h2>Conta</h2>
-    <p class="small muted">Entrando como <strong style="color:var(--text)">${esc(personName(person))}</strong> (PIN + código do casal)</p>
+    <p class="small muted">Entrando como <strong style="color:var(--text)">${esc(personName(person))}</strong> (só PIN)</p>
     <div class="row wrap"><button class="ghost" id="change-pin">Trocar meu PIN</button>
     <button class="danger" id="logout">Sair</button></div>
   </section>`;
@@ -965,20 +957,17 @@ function bind() {
     const root = modal(`<h2>Trocar meu PIN</h2>
       <label>PIN atual<input id="cp-current" type="password" inputmode="numeric"></label>
       <label>Novo PIN (4 a 6 números)<input id="cp-new" type="password" inputmode="numeric"></label>
-      <label>Código do casal<input id="cp-code" type="password"></label>
       <div class="row wrap"><button id="cp-ok">Trocar PIN</button>
       <button class="ghost" id="cp-cancel">Cancelar</button></div>`);
     root.querySelector("#cp-cancel").onclick = closeModal;
     root.querySelector("#cp-ok").onclick = async () => {
       const current = root.querySelector("#cp-current").value.trim();
       const next = root.querySelector("#cp-new").value.trim();
-      const code = root.querySelector("#cp-code").value.trim();
       if (!/^\d{4,6}$/.test(next)) return toast("Novo PIN precisa ter de 4 a 6 números.", true);
-      if (code.length < 6) return toast("Código do casal incorreto.", true);
       try {
-        const derived = await derivePassword(person, next, code);
+        const derived = await derivePassword(person, next);
         await api("/rest/v1/rpc/fc_change_pin", { method: "POST",
-          body: { p_current_pin: current, p_new_pin: next, p_code: code, p_derived: derived } });
+          body: { p_current_pin: current, p_new_pin: next, p_derived: derived } });
         closeModal(); toast("PIN trocado. Usa o novo na próxima entrada.");
       } catch (e) { toast(e.message, true); }
     };

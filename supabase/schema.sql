@@ -321,3 +321,81 @@ grant select, insert, update, delete on
   public.fc_goal_contributions, public.fc_budgets, public.fc_settings
   to authenticated;
 revoke all on public.fc_household from anon, authenticated;
+
+
+-- ===== Migration financas_casal_sem_codigo_casal =====
+-- Entrada só com escolher Pablo/Viih + PIN pessoal (sem código do casal).
+
+-- Remove o código do casal: entrada só com escolher Pablo/Viih + PIN pessoal.
+drop function if exists public.fc_setup_pin(text, text, text, text);
+drop function if exists public.fc_change_pin(text, text, text, text);
+drop function if exists public.fc_claim_profile(text, text);
+
+create or replace function public.fc_setup_status()
+returns jsonb language sql stable security definer set search_path = public as $$
+  select jsonb_build_object(
+    'pablo', exists (select 1 from public.fc_profiles where person = 'pablo' and pin_hash is not null),
+    'viih', exists (select 1 from public.fc_profiles where person = 'viih' and pin_hash is not null))
+$$;
+
+create or replace function public.fc_setup_pin(p_person text, p_pin text, p_derived text)
+returns text language plpgsql security definer set search_path = public, auth, extensions as $$
+declare
+  v_uid uuid;
+  v_pin_hash text;
+begin
+  if p_person not in ('pablo','viih') then raise exception 'perfil inválido'; end if;
+  if p_pin !~ '^[0-9]{4,6}$' then raise exception 'PIN inválido'; end if;
+  if length(coalesce(p_derived,'')) < 32 then raise exception 'dados inválidos'; end if;
+  select user_id, pin_hash into v_uid, v_pin_hash
+    from public.fc_profiles where person = p_person;
+  if v_uid is null then raise exception 'perfil não encontrado'; end if;
+  if v_pin_hash is not null then raise exception 'PIN já definido'; end if;
+  update public.fc_profiles set pin_hash = crypt(p_pin, gen_salt('bf'))
+    where person = p_person;
+  update auth.users
+    set encrypted_password = crypt(p_derived, gen_salt('bf')), updated_at = now()
+    where id = v_uid;
+  return p_person;
+end;
+$$;
+
+create or replace function public.fc_change_pin(p_current_pin text, p_new_pin text, p_derived text)
+returns text language plpgsql security definer set search_path = public, auth, extensions as $$
+declare
+  v_person text := public.fc_person();
+  v_pin_hash text;
+begin
+  if v_person is null then raise exception 'não autenticado'; end if;
+  if p_new_pin !~ '^[0-9]{4,6}$' then raise exception 'PIN inválido'; end if;
+  if length(coalesce(p_derived,'')) < 32 then raise exception 'dados inválidos'; end if;
+  select pin_hash into v_pin_hash from public.fc_profiles where person = v_person;
+  if v_pin_hash is null or crypt(coalesce(p_current_pin,''), v_pin_hash) <> v_pin_hash then
+    raise exception 'PIN atual incorreto';
+  end if;
+  update public.fc_profiles set pin_hash = crypt(p_new_pin, gen_salt('bf'))
+    where person = v_person;
+  update auth.users
+    set encrypted_password = crypt(p_derived, gen_salt('bf')), updated_at = now()
+    where id = auth.uid();
+  return v_person;
+end;
+$$;
+
+revoke all on function public.fc_setup_status() from public;
+grant execute on function public.fc_setup_status() to anon, authenticated;
+revoke all on function public.fc_setup_pin(text, text, text) from public;
+grant execute on function public.fc_setup_pin(text, text, text) to anon, authenticated;
+revoke all on function public.fc_change_pin(text, text, text) from public, anon;
+grant execute on function public.fc_change_pin(text, text, text) to authenticated;
+
+-- Zera qualquer PIN/sessão do app e remove a tabela do código do casal.
+update public.fc_profiles set pin_hash = null;
+update auth.users
+  set encrypted_password = crypt(gen_random_uuid()::text, gen_salt('bf')), updated_at = now()
+  where email in ('pablo@financas-casal.invalid','viih@financas-casal.invalid');
+delete from auth.sessions
+  where user_id in (select user_id from public.fc_profiles);
+delete from auth.refresh_tokens
+  where user_id in (select user_id::text from public.fc_profiles);
+drop table if exists public.fc_household;

@@ -7,7 +7,7 @@ Publicado em https://carrotuserbr.github.io/financas_casal/
 ## Como entrar (primeiro acesso)
 
 1. Abrir o link e escolher quem é (**Pablo** ou **Viih**).
-2. Digitar o **PIN pessoal** (4 a 6 números; na primeira vez, o PIN digitado fica sendo o teu) e o **código do casal** (mínimo 6 caracteres). O primeiro a entrar define o código; o outro usa o mesmo — combinem entre vocês, não vai no chat com o Muse.
+2. Digitar o **PIN pessoal** (4 a 6 números; na primeira vez, o PIN digitado fica sendo o teu). Só isso — sem código do casal. São dois acessos: a conta conjunta aparece pros dois e a pessoal de cada um é invisível ao outro.
 3. Tocar em **Entrar**. Sem e-mail e sem confirmação; a sessão fica salva no aparelho. Trocar o PIN: Ajustes → Trocar meu PIN.
 
 ## Contas e onde o dinheiro está
@@ -23,7 +23,7 @@ O Pablo manda foto de comprovante/print de Pix/extrato no WhatsApp e o Muse lan�
 ## Banco de dados
 
 - Tabelas `fc_*` no projeto Supabase existente (Acegua-Security), isoladas das tabelas do sistema de gestão, todas com RLS. Schema em `supabase/schema.sql`; migration `financas_casal_fc_tables` aplicada em 20/12/2026.
-- Login estilo protótipo: escolher Pablo/Viih + PIN + código do casal. Contas internas fixas no Supabase Auth (e-mail `.invalid`, já confirmado); a senha da conta é derivada no aparelho de PIN+código (SHA-256) e guardada como bcrypt. PIN e código ficam só como hash (`fc_setup_pin`/`fc_change_pin`). Migrations `financas_casal_pin_login`, `financas_casal_pin_search_path` e `financas_casal_grants` aplicadas em 20/12/2026.
+- Login estilo protótipo: escolher Pablo/Viih + PIN pessoal (sem código do casal; migration `financas_casal_sem_codigo_casal` em 20/12/2026 removeu o código e a tabela `fc_household`). Contas internas fixas no Supabase Auth (e-mail `.invalid`, já confirmado); a senha da conta é derivada no aparelho do PIN (SHA-256) e guardada como bcrypt. O PIN fica só como hash (`fc_setup_pin`/`fc_change_pin`).
 - O front usa a publishable key pública + RLS. Nunca expor service role key.
 
 ## Rodar / testes
